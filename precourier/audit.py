@@ -28,6 +28,7 @@ import dataclasses
 from typing import Any, Dict, List, Optional
 
 from . import canonical
+from .pii import redact
 from .runtime import Runtime
 from .store.db import Database
 
@@ -306,6 +307,20 @@ class AuditLog:
         not a proof.
         """
         records = [dataclasses.asdict(r) for r in self._chronological(merchant_id)]
+        for record in records:
+            # Rows written by older builds may hold address text or buyer replies.
+            # A redacted row keeps its hash, so the links still verify, but its
+            # contents can only be re-hashed from the database.
+            clean = dict(record["payload"])
+            if record["kind"] == AuditKind.ADDRESS_PATCHED:
+                clean = redact(clean)
+                for key in ("before", "after"):
+                    if isinstance(clean.get(key), dict):
+                        clean[key].pop("locality", None)
+                if isinstance(clean.get("evidence"), dict):
+                    clean["evidence"].pop("buyer_said", None)
+            record["redacted"] = clean != record["payload"]
+            record["payload"] = clean
         return {
             "merchant_id": merchant_id,
             "algorithm": "sha256(prev_hash || 0x00 || canonical_json(envelope))",

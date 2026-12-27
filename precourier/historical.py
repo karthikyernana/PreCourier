@@ -223,14 +223,18 @@ def project(tenant: Tenant, rows: Sequence[HistoricalOrder], *,
         outcomes[row.outcome.value] = outcomes.get(row.outcome.value, 0) + 1
         recommendations[gate.action.value] = recommendations.get(gate.action.value, 0) + 1
 
-        # This is a projection, not a causal claim. Only observed RTO rows are
-        # eligible for the illustrative repair scenario, and only the supported
-        # MVP address-repair action is modelled.
-        if row.outcome is OutcomeKind.RTO and gate.action.value == "address_repair":
-            projected_rto_candidates += 1
-            projected_uplift += apply_ppm(
-                ledger.swing(cfg, row.value_paise), effectiveness_ppm)
-            projected_uplift -= cfg.economics(gate.action).cost_paise
+        # This is a projection, not a causal claim. Every recommended repair is
+        # paid for, helps only an observed RTO, and can spoil a good order.
+        if gate.action.value == "address_repair":
+            econ = cfg.economics(gate.action)
+            projected_uplift -= econ.cost_paise
+            if row.outcome is OutcomeKind.RTO:
+                projected_rto_candidates += 1
+                projected_uplift += apply_ppm(
+                    ledger.swing(cfg, row.value_paise), effectiveness_ppm)
+            elif row.outcome is not OutcomeKind.CANCELLED:
+                projected_uplift -= apply_ppm(
+                    ledger.swing(cfg, row.value_paise), econ.harm_bps * 100)
         history[identity] = (
             prior_orders + 1,
             prior_rtos + int(row.outcome is OutcomeKind.RTO),
@@ -263,7 +267,8 @@ def project(tenant: Tenant, rows: Sequence[HistoricalOrder], *,
         "assumptions": {
             "effectiveness_ppm": effectiveness_ppm,
             "effectiveness": format_ppm(effectiveness_ppm),
-            "only_observed_rtos_are_eligible": True,
+            "only_observed_rtos_can_be_recovered": True,
+            "cost_and_harm_apply_to_every_recommended_repair": True,
             "only_address_repair_is_modeled": True,
             "modeled_uplift_is_not_incremental_causal_evidence": True,
         },

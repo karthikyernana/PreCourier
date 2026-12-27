@@ -17,6 +17,8 @@ The default application uses a deterministic rule model and no outbound provider
 ## Run
 
 ```bash
+python3 -m venv .venv
+./.venv/bin/pip install -r requirements-dev.txt
 ./.venv/bin/pytest -q
 ./.venv/bin/python -m precourier.backtest --seed 42
 ```
@@ -61,7 +63,7 @@ curl http://127.0.0.1:8000/v1/health
 1. In Swagger, authorize with the `PRECOURIER_API_KEY` printed by `tools/provision_local.py`.
 2. Call `POST /v1/orders` with a merchant order. The default app has no outbound channel, so this verifies scoring and safe release behavior only.
 3. Copy the returned `order_id` and call `GET /v1/orders/{order_id}/messages`.
-4. Confirm the response says `release: true`, `state: released_for_dispatch`, and `blocked_reason: no_channel` when no channel is configured.
+4. The step 2 response says `release: true`, `state: released_for_dispatch`, and `blocked_reason: no_channel` when no channel is configured. The messages list from step 3 is empty.
 5. Call `POST /v1/outcomes` with `kind: delivered` or `rto`.
 6. Call `GET /v1/orders/{order_id}` to inspect features, risk, diagnosis, messages, address revisions, transitions, and ledger-related outcome data.
 7. Call `GET /v1/reports/roi` and `GET /v1/audit` to inspect the merchant report and verified audit chain.

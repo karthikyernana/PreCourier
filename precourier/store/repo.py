@@ -258,6 +258,12 @@ class OutboxRepo:
             self._t.scope(now=self._t.runtime.stamp(), lim=max(1, min(limit, 500))))
         return [self._to_record(row) for row in rows]
 
+    def unsettled(self, order_id: str) -> List[OutboxRecord]:
+        return [self._to_record(row) for row in self._db.all(
+            "SELECT * FROM action_outbox WHERE merchant_id = :merchant_id "
+            "AND order_id = :o AND status IN ('pending', 'processing')",
+            self._t.scope(o=order_id))]
+
     def mark_processing(self, outbox_id: str) -> OutboxRecord:
         now = self._t.runtime.stamp()
         with self._db.tx():
@@ -686,6 +692,39 @@ class OrderRepo:
             "ORDER BY held_until LIMIT :lim",
             self._t.scope(now=now, lim=int(limit)))]
 
+    def stranded(self, cutoff: str, *, limit: int = 500) -> List[Order]:
+        """Orders stuck mid-pipeline with no hold deadline to release them."""
+        return [self._to_order(r) for r in self._db.all(
+            "SELECT * FROM orders WHERE merchant_id = :merchant_id "
+            "AND state IN ('received', 'scoring', 'diagnosing', 'deciding', 'acting') "
+            "AND held_until IS NULL AND updated_at <= :cutoff "
+            "ORDER BY updated_at LIMIT :lim",
+            self._t.scope(cutoff=cutoff, lim=int(limit)))]
+
+    def category_median(self, category: str, *, exclude: str,
+                        minimum: int = 20) -> Optional[Paise]:
+        """Median of recent order values in a category, once there is enough data."""
+        if not category:
+            return None
+        values = sorted(int(r["value_paise"]) for r in self._db.all(
+            "SELECT value_paise FROM orders WHERE merchant_id = :merchant_id "
+            "AND category = :c AND id <> :id ORDER BY created_at DESC LIMIT 1000",
+            self._t.scope(c=category, id=exclude)))
+        return values[len(values) // 2] if len(values) >= minimum else None
+
+    def pincode_rto_rate_ppm(self, pincode: str, *, minimum: int = 20) -> int:
+        """This merchant's RTO share for a PIN; 0 until there is enough data."""
+        if not pincode:
+            return 0
+        row = self._db.one(
+            "SELECT COUNT(*) AS n, SUM(x.kind = 'rto') AS rtos FROM outcomes x "
+            "JOIN orders o ON o.id = x.order_id "
+            "JOIN order_addresses a ON a.id = o.current_address_id "
+            "WHERE x.merchant_id = :merchant_id AND a.pincode = :p",
+            self._t.scope(p=pincode))
+        n = int(row["n"])
+        return int(row["rtos"]) * 1_000_000 // n if n >= minimum else 0
+
     def count_by_state(self) -> Dict[str, int]:
         return {str(r["state"]): int(r["n"]) for r in self._db.all(
             "SELECT state, COUNT(*) AS n FROM orders "
@@ -880,16 +919,15 @@ def _to_revision(row: Any) -> AddressRevision:
 
 
 def _address_payload(address: Address) -> Dict[str, Any]:
-    """Address fields for an audit payload, with the free-text lines kept.
+    """What the audit log says about an address: a fingerprint, never the text.
 
-    Unlike an export, the audit log intentionally retains the address: it is the
-    record of what was changed, and redacting it would make an address repair
-    unreviewable. `pii.redact` is applied at the export boundary instead.
+    The text is in `order_addresses`, numbered by the revision the entry names.
+    The digest lets an auditor check that the two still agree.
     """
-    return {"line1": address.line1, "line2": address.line2,
-            "landmark": address.landmark, "locality": address.locality,
-            "city": address.city, "state": address.state,
-            "pincode": address.pincode}
+    fields = dataclasses.asdict(address)
+    return {"pincode": address.pincode, "city": address.city,
+            "sha256": canonical.sha256_hex(canonical.dumpb(fields)),
+            "fields": sorted(k for k, v in fields.items() if v)}
 
 
 # ==========================================================================
@@ -1043,12 +1081,15 @@ class LedgerRepo:
             "  AND order_id = :o",
             self._t.scope(arm=arm, o=order_id), default=0))
 
-    def by_reason(self, *, arm: str = "live") -> Dict[str, Paise]:
+    def by_reason(self, *, arm: str = "live",
+                  since: Optional[str] = None) -> Dict[str, Paise]:
         """Totals per reason. This is the ROI report's body."""
         return {str(r["reason"]): int(r["total"]) for r in self._db.all(
             "SELECT reason, SUM(amount_paise) AS total FROM ledger_entries "
             "WHERE merchant_id = :merchant_id AND arm = :arm "
-            "GROUP BY reason ORDER BY reason", self._t.scope(arm=arm))}
+            "AND created_at >= :since "
+            "GROUP BY reason ORDER BY reason",
+            self._t.scope(arm=arm, since=since or ""))}
 
     def arms(self) -> List[str]:
         return [str(r["arm"]) for r in self._db.all(
@@ -1540,7 +1581,7 @@ class OutcomeRepo:
                "WHERE merchant_id = :merchant_id")
         params = self._t.scope()
         if since:
-            sql += " AND reported_at >= :since"
+            sql += " AND created_at >= :since"
             params["since"] = since
         return {str(r["kind"]): int(r["n"])
                 for r in self._db.all(sql + " GROUP BY kind", params)}

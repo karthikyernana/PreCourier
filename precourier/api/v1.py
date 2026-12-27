@@ -17,12 +17,14 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from .. import states
-from ..domain import Address, Channel, Mode, OutcomeKind
+from ..domain import ActionKind, Address, Channel, Mode, OutcomeKind
 from ..config import MerchantConfig
 from ..geo import REFERENCE
 from ..ledger import breakdown as ledger_breakdown
 from ..money import format_paise, to_bps, to_paise
-from ..verify import verify_address_patch
+from ..pii import normalise_phone
+from ..runtime import format_ts, parse_ts
+from ..verify import merge_address, verify_address_patch
 from ..reporting import roi_report
 from ..historical import HistoricalImportError, project_csv
 from ..store.repo import (ActionRepo, BuyerRepo, Conflict, DecisionRepo,
@@ -55,7 +57,13 @@ def _config_out(tenant: Tenant) -> Dict[str, Any]:
         reply_window_hours=config.reply_window_hours,
         decision_latency_budget_ms=config.decision_latency_budget_ms,
         max_paid_actions_per_order=config.max_paid_actions_per_order,
-        max_messages_per_buyer_24h=config.max_messages_per_buyer_24h).model_dump()
+        max_messages_per_buyer_24h=config.max_messages_per_buyer_24h,
+        auto_cancel_enabled=config.auto_cancel_enabled,
+        value_review_threshold_paise=config.value_review_threshold_paise,
+        quiet_hours_start=config.quiet_hours_start,
+        quiet_hours_end=config.quiet_hours_end,
+        tz_offset_minutes=config.tz_offset_minutes,
+        origin_pincode=config.origin_pincode).model_dump()
 
 
 def _key_out(record: ApiKeyRecord, plaintext: Optional[str] = None) -> Dict[str, Any]:
@@ -140,6 +148,25 @@ def _decision_out(d: states.Disposition) -> Dict[str, Any]:
         degraded=d.degraded).model_dump()
 
 
+def _verified_address(tenant: Tenant, order: Any,
+                      payload: schemas.AddressIn) -> Address:
+    """The patched address, or a 422 after recording why it was refused."""
+    patch = _address(payload)
+    merged = merge_address(order.address, patch)
+    # A patch with a new PIN must still agree with the city it ends up with.
+    verification = verify_address_patch(order.address, merged,
+                                        reference=REFERENCE)
+    if not verification.accepted:
+        tenant.audit.append(
+            tenant.merchant_id, "address.patch_rejected",
+            {"order_id": order.id, "code": verification.code,
+             "detail": verification.detail},
+            order_id=order.id, actor="verifier")
+        raise HTTPException(
+            HTTP_422, "%s: %s" % (verification.code, verification.detail))
+    return merged
+
+
 def _resolve_order_id(tenant: Tenant, order_id: Optional[str],
                       external_id: Optional[str]) -> str:
     if order_id:
@@ -168,10 +195,9 @@ def create_order(request: Request, payload: schemas.OrderIn,
     modes the response is always `release: true` -- those modes never block
     fulfilment, by definition.
 
-    **Integration contract:** if this endpoint returns a non-2xx status, or times
-    out, print the label. Every error body carries `release: true` for exactly that
-    reason. A system that stops a merchant shipping when it is broken is worse than
-    no system.
+    **Integration contract:** if this endpoint returns a 5xx status, or times
+    out, print the label. A system that stops a merchant shipping when it is broken
+    is worse than no system. A 4xx means the request itself was rejected.
     """
     app_state = state_of(request)
     mode = _enum(Mode, payload.mode, "mode") if payload.mode else None
@@ -294,9 +320,12 @@ def resolve_order(request: Request, order_id: str,
                 return slot.response
             service = app_state.service(tenant)
             try:
+                address = None
+                if payload.address is not None:
+                    address = _verified_address(
+                        tenant, OrderRepo(tenant).get(order_id), payload.address)
                 disposition = service.resolve(
-                    order_id, resolution,
-                    address=_address(payload.address) if payload.address else None,
+                    order_id, resolution, address=address,
                     detail=payload.detail)
             except NotFound:
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "no such order")
@@ -323,37 +352,52 @@ def inbound_message(request: Request, order_id: str,
                         {"order_id": order_id,
                          **payload.model_dump(mode="json")}) as slot:
             if slot.replayed:
+                if slot.status_code >= 400:
+                    raise HTTPException(slot.status_code,
+                                        str(slot.response["detail"]))
                 return slot.response
-            orders = OrderRepo(tenant)
+            service = app_state.service(tenant)
             try:
-                order = orders.get(order_id)
+                order = OrderRepo(tenant).get(order_id)
                 MessageRepo(tenant).record_inbound(
                     order.id, order.buyer_id, channel=channel,
                     body=payload.body)
-                if payload.address is not None:
-                    verification = verify_address_patch(
-                        order.address, _address(payload.address),
-                        reference=REFERENCE)
-                    if not verification.accepted:
-                        tenant.audit.append(
-                            tenant.merchant_id,
-                            "address.patch_rejected",
-                            {"order_id": order_id, "code": verification.code,
-                             "detail": verification.detail},
-                            order_id=order_id, actor="verifier")
-                        raise HTTPException(
-                            HTTP_422, "%s: %s" % (verification.code,
-                                                   verification.detail))
-                resolution = (states.Resolution.ADDRESS_CORRECTED
-                              if payload.address is not None
-                              else states.Resolution.ADDRESS_CONFIRMED)
-                disposition = app_state.service(tenant).resolve(
-                    order_id, resolution,
-                    address=_address(payload.address)
-                    if payload.address is not None else None,
-                    detail=payload.detail or payload.body)
+                opted_out, intent = states.read_reply(payload.body)
+                if opted_out:
+                    BuyerRepo(tenant).set_never_contact(order.buyer_id)
+
+                resolution = None
+                address = None
+                if intent == "cancel":
+                    resolution = states.Resolution.CANCELLED_BY_BUYER
+                elif payload.address is not None:
+                    address = _verified_address(tenant, order, payload.address)
+                    resolution = states.Resolution.ADDRESS_CORRECTED
+                elif intent == "confirm":
+                    latest = DecisionRepo(tenant).latest(order.id)
+                    resolution = (
+                        states.Resolution.CONTACT_CONFIRMED
+                        if latest is not None
+                        and latest.action is ActionKind.CONTACT_VERIFY
+                        else states.Resolution.ADDRESS_CONFIRMED)
+
+                if resolution is not None:
+                    disposition = service.resolve(
+                        order_id, resolution, address=address,
+                        detail=payload.detail)
+                elif opted_out:
+                    # Pending contact is over; the parcel carries on.
+                    disposition = service.release(
+                        order_id, reason="buyer opted out", actor="buyer")
+                else:
+                    disposition = service.current(
+                        order_id, reason="reply not understood; still waiting")
             except NotFound:
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "no such order")
+            except HTTPException as exc:
+                # Remember the refusal, so a retry does not store the reply twice.
+                slot.store({"detail": exc.detail}, status_code=exc.status_code)
+                raise
             except ValueError as exc:
                 raise HTTPException(HTTP_422, str(exc))
             body = _decision_out(disposition)
@@ -545,14 +589,21 @@ def get_roi_report(request: Request, tenant: Tenant = Depends(get_tenant),
                    ) -> Dict[str, Any]:
     if not arm or len(arm) > 40:
         raise HTTPException(HTTP_422, "arm must be a non-empty short name")
-    return roi_report(tenant, arm=arm, since=since)
+    if since is not None:
+        try:
+            since = format_ts(parse_ts(since))
+        except (ValueError, OverflowError):
+            raise HTTPException(HTTP_422, "since must be an ISO-8601 timestamp")
+    with state_of(request).lock:
+        return roi_report(tenant, arm=arm, since=since)
 
 
 @router.get("/audit", summary="Export the tenant audit chain")
 def export_audit(request: Request, tenant: Tenant = Depends(get_tenant)
                  ) -> Dict[str, Any]:
-    verification = tenant.audit.verify(tenant.merchant_id)
-    exported = tenant.audit.export(tenant.merchant_id)
+    with state_of(request).lock:
+        verification = tenant.audit.verify(tenant.merchant_id)
+        exported = tenant.audit.export(tenant.merchant_id)
     exported["verification"] = {
         "ok": verification.ok,
         "entries_checked": verification.entries_checked,
@@ -564,44 +615,84 @@ def export_audit(request: Request, tenant: Tenant = Depends(get_tenant)
 
 @router.get("/merchant/config", response_model=schemas.ConfigOut,
             summary="Read merchant decision and economic configuration")
-def get_config(tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    return _config_out(tenant)
+def get_config(request: Request,
+               tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        return _config_out(tenant)
 
 
 @router.patch("/merchant/config", response_model=schemas.ConfigOut,
               summary="Update merchant decision and economic configuration")
-def update_config(payload: schemas.ConfigUpdateIn,
+def update_config(request: Request, payload: schemas.ConfigUpdateIn,
                   tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    try:
-        updated = save_config(tenant, _updated_config(tenant, payload))
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(HTTP_422, str(exc))
-    return _config_out(updated)
+    with state_of(request).lock:
+        try:
+            updated = save_config(tenant, _updated_config(tenant, payload))
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(HTTP_422, str(exc))
+        return _config_out(updated)
 
 
 @router.get("/merchant/api-keys", response_model=list[schemas.ApiKeyOut],
             summary="List merchant API-key metadata")
-def get_api_keys(tenant: Tenant = Depends(get_tenant)) -> List[Dict[str, Any]]:
-    return [_key_out(record) for record in list_api_keys(tenant)]
+def get_api_keys(request: Request,
+                 tenant: Tenant = Depends(get_tenant)) -> List[Dict[str, Any]]:
+    with state_of(request).lock:
+        return [_key_out(record) for record in list_api_keys(tenant)]
 
 
 @router.post("/merchant/api-keys", response_model=schemas.ApiKeyOut,
              summary="Issue a merchant API key; plaintext is returned once")
-def create_api_key(payload: schemas.ApiKeyCreateIn,
+def create_api_key(request: Request, payload: schemas.ApiKeyCreateIn,
                    tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
     if payload.mode not in ("test", "live"):
         raise HTTPException(HTTP_422, "mode must be test or live")
-    plaintext, record = issue_api_key(tenant, mode=payload.mode,
-                                      label=payload.label)
+    if payload.mode == "live" and not tenant.is_live:
+        raise HTTPException(status.HTTP_403_FORBIDDEN,
+                            "a test key cannot issue a live key")
+    with state_of(request).lock:
+        plaintext, record = issue_api_key(tenant, mode=payload.mode,
+                                          label=payload.label)
     return _key_out(record, plaintext)
 
 
 @router.post("/merchant/api-keys/{api_key_id}/revoke",
              summary="Revoke a merchant API key")
-def delete_api_key(api_key_id: str,
+def delete_api_key(request: Request, api_key_id: str,
                    tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    try:
+    with state_of(request).lock:
+        active = {r.id: r for r in list_api_keys(tenant) if r.active}
+        target = active.get(api_key_id)
+        if target is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND,
+                                "no active key with that id")
+        if target.mode == "live" and not tenant.is_live:
+            raise HTTPException(status.HTTP_403_FORBIDDEN,
+                                "a test key cannot revoke a live key")
+        if len(active) == 1:
+            raise HTTPException(status.HTTP_409_CONFLICT,
+                                "cannot revoke the last active key")
         revoke_api_key(tenant, api_key_id)
-    except Exception as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc))
     return {"revoked": True, "api_key_id": api_key_id}
+
+
+@router.post("/buyers/consent",
+             summary="Record consent, withdrawal or opt-out for a buyer")
+def set_buyer_consent(request: Request, payload: schemas.ConsentIn,
+                      tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    channel = (_enum(Channel, payload.channel, "channel")
+               if payload.channel is not None else None)
+    with state_of(request).lock:
+        buyers = BuyerRepo(tenant)
+        # Upsert, so an opt-out arriving before the first order still sticks.
+        if not normalise_phone(payload.phone).digits:
+            raise HTTPException(HTTP_422, "phone has no digits")
+        buyer = buyers.upsert(phone=payload.phone)
+        if payload.never_contact:
+            buyers.set_never_contact(buyer.id, source="merchant")
+        if channel is not None and payload.granted is not None:
+            buyers.set_consent(buyer.id, channel, payload.granted,
+                               source="merchant")
+        buyer = buyers.get(buyer.id)
+    return {"buyer_id": buyer.id, "consent": buyer.consent,
+            "never_contact": buyer.never_contact}

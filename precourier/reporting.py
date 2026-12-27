@@ -24,8 +24,8 @@ def roi_report(tenant: Tenant, *, arm: str = "live",
     ledger_repo = LedgerRepo(tenant)
     outcomes = OutcomeRepo(tenant).counts(since=since)
     decisions = DecisionRepo(tenant).counts_by_action(since=since)
-    by_reason = ledger_repo.by_reason(arm=arm)
-    net = ledger_repo.net(arm=arm)
+    by_reason = ledger_repo.by_reason(arm=arm, since=since)
+    net = sum(by_reason.values())
     evaluated = sum(decisions.values())
     action_spend = -sum(
         amount for reason, amount in by_reason.items()

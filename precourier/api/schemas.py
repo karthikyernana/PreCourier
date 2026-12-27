@@ -9,19 +9,34 @@ number becomes a float, a float becomes 1199.9999999999998, and the difference
 lands in a merchant's margin report. `money.to_paise` refuses floats at the bottom
 of the stack; this refuses them at the top, so the error names the field.
 
-**Every response says what to do with the parcel.** `release` is the field the
-merchant's integration branches on, and it is present on success, on a handled
-error, and on an internal failure. A response this system cannot phrase as an
-instruction about a parcel is not a useful response.
+**Every response carries `release`.** It is the field the merchant's integration
+branches on: the decision on success, true on an internal failure, and false on a
+rejected request, which is not an instruction to ship.
 """
 
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (BaseModel, ConfigDict, Field, field_validator,
+                      model_validator)
 
 from ..money import Paise, to_paise
+from ..runtime import format_ts, parse_ts
+
+
+#: One crore rupees. Beyond this an order value is an integration bug.
+MAX_ORDER_PAISE = 1_000_000_000
+
+
+def _iso(value: Optional[str]) -> Optional[str]:
+    """Normalise a timestamp to the stored UTC form, or refuse it."""
+    if value is None or not value.strip():
+        return None
+    try:
+        return format_ts(parse_ts(value))
+    except (ValueError, OverflowError):
+        raise ValueError("must be an ISO-8601 timestamp")
 
 
 class _Strict(BaseModel):
@@ -69,7 +84,7 @@ class OrderIn(_Strict):
         default=None,
         description="Order value in rupees as a decimal string, e.g. \"1200.00\".")
     value_paise: Optional[int] = Field(
-        default=None, ge=0,
+        default=None, ge=0, le=10 ** 14,
         description="Order value in integer paise. Use this or `value`, not both.")
     external_id: str = ""
     placed_at: Optional[str] = None
@@ -87,12 +102,20 @@ class OrderIn(_Strict):
                     "Without a flag for the merchant's channel, no message is "
                     "sent and the refusal is recorded.")
 
+    @field_validator("placed_at")
+    @classmethod
+    def _placed_at_is_a_time(cls, value: Optional[str]) -> Optional[str]:
+        return _iso(value)
+
     @model_validator(mode="after")
     def _exactly_one_money_field(self) -> "OrderIn":
         if (self.value is None) == (self.value_paise is None):
             raise ValueError(
                 "supply exactly one of `value` (rupees as a decimal string) or "
                 "`value_paise` (integer paise)")
+        if not 0 <= self.paise() <= MAX_ORDER_PAISE:
+            raise ValueError("order value must be between 0 and %d paise"
+                             % MAX_ORDER_PAISE)
         return self
 
     def paise(self) -> Paise:
@@ -114,6 +137,11 @@ class OutcomeIn(_Strict):
     carrier_reason: str = ""
     attempts: int = Field(default=0, ge=0)
     reported_at: Optional[str] = None
+
+    @field_validator("reported_at")
+    @classmethod
+    def _reported_at_is_a_time(cls, value: Optional[str]) -> Optional[str]:
+        return _iso(value)
 
     @model_validator(mode="after")
     def _identifies_an_order(self) -> "OutcomeIn":
@@ -184,16 +212,36 @@ class ConfigUpdateIn(_Strict):
     auto_cancel_enabled: Optional[bool] = None
     value_review_threshold: Optional[str] = None
     mode: Optional[str] = None
-    max_hold_minutes: Optional[int] = Field(default=None, gt=0)
-    reply_window_hours: Optional[int] = Field(default=None, gt=0)
-    decision_latency_budget_ms: Optional[int] = Field(default=None, gt=0)
+    max_hold_minutes: Optional[int] = Field(default=None, gt=0, le=10_080)
+    reply_window_hours: Optional[int] = Field(default=None, gt=0, le=168)
+    decision_latency_budget_ms: Optional[int] = Field(default=None, gt=0,
+                                                    le=600_000)
     quiet_hours_start: Optional[int] = Field(default=None, ge=0, le=23)
     quiet_hours_end: Optional[int] = Field(default=None, ge=0, le=23)
-    tz_offset_minutes: Optional[int] = None
-    max_paid_actions_per_order: Optional[int] = Field(default=None, ge=1)
-    max_messages_per_buyer_24h: Optional[int] = Field(default=None, ge=0)
+    tz_offset_minutes: Optional[int] = Field(default=None, ge=-720, le=840)
+    max_paid_actions_per_order: Optional[int] = Field(default=None, ge=1,
+                                                    le=100)
+    max_messages_per_buyer_24h: Optional[int] = Field(default=None, ge=0,
+                                                    le=100)
     default_channel: Optional[str] = None
     origin_pincode: Optional[str] = None
+
+
+class ConsentIn(_Strict):
+    """Record a buyer's consent, withdrawal, or opt-out of all contact."""
+
+    phone: str = Field(min_length=1)
+    channel: Optional[str] = None
+    granted: Optional[bool] = None
+    never_contact: bool = False
+
+    @model_validator(mode="after")
+    def _says_something(self) -> "ConsentIn":
+        if not self.never_contact and (self.channel is None
+                                       or self.granted is None):
+            raise ValueError("supply `channel` and `granted`, or "
+                             "`never_contact: true`")
+        return self
 
 
 class ApiKeyCreateIn(_Strict):
@@ -220,6 +268,12 @@ class ConfigOut(BaseModel):
     decision_latency_budget_ms: int
     max_paid_actions_per_order: int
     max_messages_per_buyer_24h: int
+    auto_cancel_enabled: bool
+    value_review_threshold_paise: int
+    quiet_hours_start: int
+    quiet_hours_end: int
+    tz_offset_minutes: int
+    origin_pincode: str
 
 
 class ApiKeyOut(BaseModel):
@@ -301,14 +355,14 @@ class OrderOut(BaseModel):
 class ErrorOut(BaseModel):
     """Every error body, including the fail-open one.
 
-    `release` is present on errors too, and that is the whole point. A gateway-mode
-    integration blocked on a 500 with no instruction has to guess, and the guess
-    that loses money is "wait". So the error says what to do.
+    `release` is true only when this system failed (5xx). A rejected request
+    (bad key, bad body, unknown order) says nothing about any parcel, so it is
+    false: see `docs/API-CONTRACTS.md`, "Release semantics".
     """
 
     error: str
     detail: str = ""
-    release: bool = True
+    release: bool = False
     order_id: Optional[str] = None
 
 

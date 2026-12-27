@@ -43,7 +43,7 @@ def test_features_are_observable_and_reference_lookups_are_injected():
     assert features.locality_in_reference is True
     assert features.pincode_tier == "metro"
     assert features.has_house_number is True
-    assert features.impulse_hour is True
+    assert features.impulse_hour is False  # 07:30 or later in India
     assert features.features_id == build_features(
         _order(), _buyer(), reference=_Reference(), config=kolam_config()).features_id
 

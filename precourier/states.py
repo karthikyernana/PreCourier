@@ -39,6 +39,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import guards
@@ -156,38 +157,75 @@ class RuleDecider(Decider):
     """
 
     def __init__(self, *, reference: Any = None,
-                 model_version: str = "rule-v1") -> None:
+                 model_version: str = "rule-v1", carrier: Any = None) -> None:
         self._reference = reference
         self._model_version = model_version
+        #: Optional `adapters.CarrierAdapter`. No vendor ships in this build. It is
+        #: called inside the decision transaction, so it must answer from a cache.
+        self._carrier = carrier
 
     def decide(self, tenant: Tenant, order: Order, buyer: Buyer) -> Verdict:
         from .geo import REFERENCE
         from .intelligence import (build_features, diagnose, evaluate_gate,
-                                   rule_risk_score)
+                                   restrict_to_mvp, rule_risk_score)
         from .guards import month_start
 
+        serviceable = validation = None
+        if self._carrier is not None:
+            serviceable = self._carrier.check_serviceability(
+                order.address,
+                payment_method=order.payment_method).serviceable
+            validation = self._carrier.validate_address(order.address).accepted
+
+        # The merchant's own history, excluding the order being decided.
+        orders = OrderRepo(tenant)
         features = build_features(
             order, buyer, config=tenant.config,
-            reference=self._reference if self._reference is not None else REFERENCE)
+            reference=self._reference if self._reference is not None else REFERENCE,
+            category_median_paise=orders.category_median(
+                order.category, exclude=order.id),
+            pincode_rto_rate_ppm=orders.pincode_rto_rate_ppm(
+                order.address.pincode),
+            cod_serviceable=serviceable, carrier_validation=validation)
         score = rule_risk_score(features, model_version=self._model_version)
         diagnosis = diagnose(features)
-        gate = evaluate_gate(
+        gate = restrict_to_mvp(evaluate_gate(
             tenant.config, order, score, diagnosis,
             spent_this_month_paise=LedgerRepo(tenant).spend_since(
-                month_start(tenant)))
-        if gate.action in (ActionKind.PREPAID_CONVERSION,
-                           ActionKind.PART_PAYMENT, ActionKind.CANCEL):
-            gate = dataclasses.replace(
-                gate, action=ActionKind.NO_ACTION,
-                reason=("%s is not enabled in the India-first MVP; no action "
-                        "was taken" % gate.action.value),
-                hold_minutes=None,
-                gate_inputs={**gate.gate_inputs,
-                             "unsupported_mvp_action": gate.action.value})
+                month_start(tenant))))
         return dataclasses.replace(
             gate.to_verdict(),
             feature_payload=features.first_pass_mapping(), risk_score=score,
             diagnosis=diagnosis)
+
+
+# ==========================================================================
+# which replies mean what
+# ==========================================================================
+
+_OPT_OUT = re.compile(r"\b(stop|unsubscribe|opt ?out|do not (contact|message))\b")
+_CANCEL = re.compile(r"\b(cancel(led)?|don'?t want|do not want|not interested)\b")
+_NEGATED_CANCEL = re.compile(
+    r"\b(don'?t|do not|not|never)\s+(to\s+)?cancel")
+_CONFIRM = re.compile(
+    r"(yes|y|ok|okay|confirm|confirmed|correct|haan|ha)( (it is |its )?correct)?"
+    r"( (please|thanks|thank you))?"
+    r"|((the |my )?(address|number) is (correct|right))")
+
+
+def read_reply(body: str) -> Tuple[bool, str]:
+    """`(opted_out, intent)`, intent being "cancel", "confirm" or "unknown".
+
+    Deliberately narrow: only an unambiguous reply moves an order. Anything else
+    stays held until a person or the hold timer deals with it.
+    """
+    text = " ".join(body.casefold().replace("\u2019", "'").split())
+    opted_out = bool(_OPT_OUT.search(text))
+    if _CANCEL.search(text) and not _NEGATED_CANCEL.search(text):
+        return opted_out, "cancel"
+    if _CONFIRM.fullmatch(re.sub(r"[^a-z ]+", "", text).strip()):
+        return opted_out, "confirm"
+    return opted_out, "unknown"
 
 
 # ==========================================================================
@@ -267,7 +305,8 @@ def _simulated_message(order: Order, verdict: Verdict) -> str:
     if verdict.action is ActionKind.ADDRESS_REPAIR:
         return ("PreCourier simulated message for order %s: please reply with "
                 "your flat/house number, locality and landmark so we can verify "
-                "your delivery address. COD remains available." % order.id)
+                "your delivery address, or YES if it is correct, or CANCEL. "
+                "COD remains available." % order.id)
     if verdict.action is ActionKind.CONTACT_VERIFY:
         return ("PreCourier simulated message for order %s: please confirm the "
                 "mobile number the courier should use for delivery." % order.id)
@@ -707,11 +746,11 @@ class OrderService:
                         "ADDRESS_CORRECTED needs the corrected address; "
                         "recording the resolution without it would claim a repair "
                         "that left the address untouched")
+                # `detail` is buyer free text: it lives in `messages`, never in
+                # the audit chain.
                 self.orders.patch_address(
                     order.id, address, source="buyer_confirmed",
-                    evidence={"resolution": resolution.value,
-                              "buyer_said": detail} if detail else
-                             {"resolution": resolution.value})
+                    evidence={"resolution": resolution.value})
 
             if resolution not in (Resolution.MERCHANT_RELEASED,
                                   Resolution.MERCHANT_CANCELLED,
@@ -721,17 +760,22 @@ class OrderService:
 
             target = RESOLUTION_STATE[resolution]
             if order.state is OrderState.RELEASED_FOR_DISPATCH:
-                # Advisory mode released before the buyer answered. The reply is
-                # still worth keeping -- the label may not be printed yet, and the
-                # address correction helps this buyer's next order either way --
-                # but the state does not go backwards.
+                if resolution is Resolution.MERCHANT_CANCELLED:
+                    raise ValueError(
+                        "order %s is already released for dispatch" % order.id)
+                if resolution is Resolution.CANCELLED_BY_BUYER:
+                    # Advisory mode released first. The buyer still said no, and
+                    # the merchant must be told not to ship.
+                    order = self.orders.transition(
+                        order.id, OrderState.CANCELLED, actor="buyer",
+                        reason=resolution.value)
+                    return self._settled(order, reason=resolution.value)
+                # A late reply is still worth keeping, but does not move the order.
                 return self._settled(
                     order,
                     reason="%s arrived after release" % resolution.value)
 
-            order = self._advance(order, target,
-                                  reason="%s%s" % (resolution.value,
-                                                   ": " + detail if detail else ""))
+            order = self._advance(order, target, reason=resolution.value)
             if target is not OrderState.RELEASED_FOR_DISPATCH \
                     and target not in TERMINAL_STATES:
                 order = self.orders.release(
@@ -796,7 +840,38 @@ class OrderService:
                 released.append(self._settled(moved, reason="hold expired"))
             except Exception as exc:            # noqa: BLE001
                 released.append(self._fail_open(order.id, exc))
+        return released + self.recover_stranded()
+
+    def recover_stranded(self, *, after_minutes: int = 5) -> List[Disposition]:
+        """Release orders a crash left mid-pipeline, where no hold timer exists.
+
+        A half-finished send is marked failed and not resent: without a provider
+        idempotency key a resend could message the buyer twice.
+        """
+        cutoff = self._t.runtime.clock.plus_minutes(-after_minutes)
+        released: List[Disposition] = []
+        for order in self.orders.stranded(cutoff):
+            try:
+                with self._t.db.tx():
+                    outbox = OutboxRepo(self._t)
+                    for record in outbox.unsettled(order.id):
+                        outbox.fail(record.id, "abandoned")
+                    for action in self.actions.for_order(order.id):
+                        if action.status == "pending":
+                            self.actions.settle(action.id, "failed",
+                                                blocked_reason="abandoned")
+                    moved = self._advance(
+                        order, OrderState.RELEASED_FOR_DISPATCH,
+                        reason="processing was interrupted; releasing",
+                        actor="timeout")
+                released.append(self._settled(moved, reason="recovered"))
+            except Exception as exc:            # noqa: BLE001
+                released.append(self._fail_open(order.id, exc))
         return released
+
+    def current(self, order_id: str, *, reason: str) -> Disposition:
+        """Where an order stands now, without moving it."""
+        return self._settled(self.orders.get(order_id), reason=reason)
 
     def pending_holds(self) -> List[Order]:
         return self.orders.in_states(sorted(HOLDING_STATES,

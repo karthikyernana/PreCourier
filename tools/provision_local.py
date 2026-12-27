@@ -35,7 +35,8 @@ def main() -> int:
     tenant = provision_merchant(
         db, runtime, "Local Merchant", merchant_id=merchant_id,
         config=kolam_config(merchant_id=merchant_id).replace(mode=Mode.GATEWAY))
-    key, record = issue_api_key(tenant, mode="test", label="local inspection")
+    mode = "live" if "--live" in sys.argv[1:] else "test"
+    key, record = issue_api_key(tenant, mode=mode, label="local inspection")
     print("PRECOURIER_API_KEY=%s" % key)
     print("API_KEY_PREFIX=%s" % record.key_prefix)
     print("CONSOLE_URL=http://127.0.0.1:8000/console")

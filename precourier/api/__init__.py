@@ -117,7 +117,7 @@ def create_app(*, db: Optional[Database] = None,
 def _error(status_code: int, error: str, detail: str = "",
            order_id: Optional[str] = None) -> JSONResponse:
     body = schemas.ErrorOut(error=error, detail=detail,
-                            release=True, order_id=order_id)
+                            release=status_code >= 500, order_id=order_id)
     return JSONResponse(status_code=status_code, content=body.model_dump())
 
 
@@ -285,10 +285,10 @@ produced the threshold, and what was done about it.
 ### The integration contract
 
 *   Branch on `release`. `true` means print. `false` means hold until `held_until`.
-*   **On any error, or any timeout, print the label.** Every error body from this API
-    carries `release: true` for that reason. A hold is never worth a stalled
-    dispatch queue, and every order is auto-released after `max_hold_minutes`
-    regardless of what this service does or fails to do.
+*   **On a 5xx or a timeout, print the label.** Those bodies carry `release: true`.
+    A 4xx means the request was rejected (bad key, bad body, unknown order): fix
+    it; it is not permission to ship. Every accepted order is auto-released after
+    `max_hold_minutes`.
 *   Send `Idempotency-Key` on writes. A replayed key returns the original response
     rather than deciding twice.
 *   Money is an integer number of paise, or a decimal string. Never a JSON number.

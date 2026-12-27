@@ -32,6 +32,13 @@ def _same_city(left: str, right: str) -> bool:
     return bool(normal(left)) and normal(left) == normal(right)
 
 
+def merge_address(original: Address, patch: Address) -> Address:
+    """Apply a patch: a field the reply did not supply keeps its old value."""
+    return dataclasses.replace(original, **{
+        name: value.strip()
+        for name, value in dataclasses.asdict(patch).items() if value.strip()})
+
+
 def verify_address_patch(original: Address, candidate: Address, *,
                          reference: Optional[Any] = None,
                          carrier_valid: Optional[bool] = None) -> Verification:
@@ -70,4 +77,4 @@ def verify_address_patch(original: Address, candidate: Address, *,
     return Verification(True)
 
 
-__all__ = ["Verification", "verify_address_patch"]
+__all__ = ["Verification", "merge_address", "verify_address_patch"]
