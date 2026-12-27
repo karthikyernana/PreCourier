@@ -38,7 +38,7 @@ from fastapi.responses import JSONResponse
 from fastapi.responses import HTMLResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .. import states
+from .. import delivery, states
 from ..audit import AuditLog
 from ..runtime import Runtime, SystemClock
 from ..store.db import SCHEMA_VERSION, Database
@@ -46,6 +46,7 @@ from ..tenancy import list_merchants, load_tenant
 from . import schemas, v1
 from .deps import HTTP_422, AppState
 from ..console import CONSOLE_HTML
+from ..storefront import SHOP_HTML
 
 log = logging.getLogger("precourier.api")
 
@@ -106,6 +107,8 @@ def create_app(*, db: Optional[Database] = None,
     _install_latency_header(app)
     _install_health(app)
     app.add_api_route("/console", lambda: HTMLResponse(CONSOLE_HTML),
+                     methods=["GET"], include_in_schema=False)
+    app.add_api_route("/shop", lambda: HTMLResponse(SHOP_HTML),
                      methods=["GET"], include_in_schema=False)
     return app
 
@@ -272,6 +275,12 @@ def sweep_all(app_state: AppState) -> int:
             tenant = load_tenant(app_state.db, app_state.runtime,
                                  str(row["id"]))
             total += len(app_state.service(tenant).sweep())
+    # Outside the sweep's lock: delivery takes it only around database work.
+    for row in merchants:
+        if str(row.get("status", "active")) == "active":
+            delivery.deliver(
+                load_tenant(app_state.db, app_state.runtime, str(row["id"])),
+                lock=app_state.lock)
     return total
 
 

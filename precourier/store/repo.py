@@ -23,6 +23,7 @@ name, so the Postgres port stays inside `store/`.
 from __future__ import annotations
 
 import dataclasses
+import json
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .. import canonical
@@ -1639,3 +1640,210 @@ class IdempotencyRepo:
             self._t.scope(k=key, e=endpoint, h=request_hash,
                           r=canonical.dumps(response), s=int(status_code),
                           at=self._t.runtime.stamp()))
+
+
+# ==========================================================================
+# models, learned effectiveness, webhooks
+# ==========================================================================
+
+class ModelRepo:
+    """The merchant's model registry. At most one model is active."""
+
+    def __init__(self, tenant: Tenant) -> None:
+        self._t = tenant
+        self._db = tenant.db
+
+    def register(self, result: Dict[str, Any], *, promote: bool) -> str:
+        version = "%s-%s" % (result["winner"], self._t.runtime.new_id("model"))
+        now = self._t.runtime.stamp()
+        with self._db.tx():
+            if promote:
+                self.retire()
+            self._db.insert("models", {
+                "version": version, "merchant_id": self._t.merchant_id,
+                "kind": result["winner"], "n_labels": result["n_labels"],
+                "metrics_json": canonical.dumps(result["metrics"]),
+                "feature_list_json": canonical.dumps(
+                    result["artefact"]["features"]),
+                # Holds floats, so plain JSON: it is never hashed.
+                "artefact_json": json.dumps(result["artefact"]),
+                "promoted_at": now if promote else None, "created_at": now})
+            self._t.audit.append(
+                self._t.merchant_id,
+                AuditKind.MODEL_PROMOTED if promote else AuditKind.MODEL_REJECTED,
+                {"version": version, "n_labels": result["n_labels"]},
+                actor="system")
+        return version
+
+    def retire(self) -> None:
+        """Fall back to the rule score."""
+        self._db.execute(
+            "UPDATE models SET retired_at = :now WHERE merchant_id = :merchant_id "
+            "AND retired_at IS NULL AND promoted_at IS NOT NULL",
+            self._t.scope(now=self._t.runtime.stamp()))
+
+    def active(self) -> Optional[Tuple[str, Dict[str, Any]]]:
+        row = self._db.one(
+            "SELECT version, artefact_json FROM models "
+            "WHERE merchant_id = :merchant_id AND promoted_at IS NOT NULL "
+            "AND retired_at IS NULL ORDER BY promoted_at DESC LIMIT 1",
+            self._t.scope())
+        if row is None:
+            return None
+        return str(row["version"]), json.loads(str(row["artefact_json"]))
+
+    def all(self) -> List[Dict[str, Any]]:
+        return [{"version": str(r["version"]), "kind": str(r["kind"]),
+                 "n_labels": int(r["n_labels"]),
+                 "active": r["promoted_at"] is not None and r["retired_at"] is None,
+                 "metrics": canonical.loads(str(r["metrics_json"])),
+                 "created_at": str(r["created_at"])}
+                for r in self._db.all(
+                    "SELECT * FROM models WHERE merchant_id = :merchant_id "
+                    "ORDER BY created_at DESC, version DESC", self._t.scope())]
+
+    def training_examples(self) -> List[Tuple[Dict[str, Any], int, int]]:
+        """Decision-time features joined to real outcomes, oldest first.
+
+        Only orders nobody contacted: an intervention changes the outcome, and
+        training on it would teach the model that risky orders are safe.
+        """
+        rows = self._db.all(
+            "SELECT f.payload_json, s.raw_ppm, x.kind FROM features f "
+            "JOIN outcomes x ON x.order_id = f.order_id "
+            "  AND x.merchant_id = f.merchant_id "
+            "JOIN risk_scores s ON s.features_id = f.id "
+            "WHERE f.merchant_id = :merchant_id AND x.kind IN ('delivered', 'rto') "
+            "AND NOT EXISTS (SELECT 1 FROM actions a WHERE a.order_id = f.order_id "
+            "  AND a.merchant_id = f.merchant_id AND a.status = 'succeeded') "
+            "ORDER BY x.created_at, f.order_id", self._t.scope())
+        return [(canonical.loads(str(r["payload_json"])), int(r["raw_ppm"] or 0),
+                 int(r["kind"] == "rto")) for r in rows]
+
+
+class EffectivenessRepo:
+    """How often each action prevents the return it was aimed at (PRD section 7).
+
+    A Beta-Bernoulli posterior mean: the prior counts as `PRIOR_WEIGHT` returns,
+    and each treated order adds its predicted return probability as an expected
+    return, less the returns actually seen. It is only as honest as the model's
+    calibration, because there is no control group.
+    """
+
+    PRIOR_PPM = 550_000
+    PRIOR_WEIGHT = 30
+    MIN_TRIALS = 30
+
+    def __init__(self, tenant: Tenant) -> None:
+        self._t = tenant
+        self._db = tenant.db
+
+    def ppm(self, action: ActionKind, cause: str) -> int:
+        row = self._db.one(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(s.p_rto_ppm), 0) AS expected, "
+            "COALESCE(SUM(x.kind = 'rto'), 0) AS returned FROM actions a "
+            "JOIN decisions d ON d.id = a.decision_id "
+            "JOIN diagnoses g ON g.id = d.diagnosis_id "
+            "JOIN risk_scores s ON s.id = d.risk_score_id "
+            "JOIN outcomes x ON x.order_id = a.order_id "
+            "WHERE a.merchant_id = :merchant_id AND a.kind = :kind "
+            "AND g.cause = :cause AND a.status = 'succeeded' "
+            "AND x.kind IN ('delivered', 'rto', 'prepaid_delivered')",
+            self._t.scope(kind=action.value, cause=cause))
+        if int(row["n"]) < self.MIN_TRIALS:
+            return self.PRIOR_PPM
+        expected = int(row["expected"]) // 1000      # thousandths of a return
+        prior = self.PRIOR_WEIGHT * 1000
+        prevented = max(0, expected - int(row["returned"]) * 1000)
+        value = ((prior * self.PRIOR_PPM + prevented * 1_000_000)
+                 // (prior + expected))
+        return max(50_000, min(900_000, value))
+
+
+class WebhookRepo:
+    """Merchant endpoints and the delivery log, which is also the retry queue."""
+
+    MAX_ATTEMPTS = 5
+
+    def __init__(self, tenant: Tenant) -> None:
+        self._t = tenant
+        self._db = tenant.db
+
+    def add(self, url: str, secret: str) -> str:
+        endpoint_id = self._t.runtime.new_id("webhook")
+        with self._db.tx():
+            # Start at the current tail: a new endpoint is not sent history.
+            after = int(self._db.scalar(
+                "SELECT MAX(seq) FROM audit_log WHERE merchant_id = :merchant_id",
+                self._t.scope(), default=0))
+            self._db.insert("webhook_endpoints", {
+                "id": endpoint_id, "merchant_id": self._t.merchant_id,
+                "url": url, "secret": secret, "events": str(after),
+                "created_at": self._t.runtime.stamp()})
+        return endpoint_id
+
+    def endpoints(self) -> List[Dict[str, Any]]:
+        return [dict(r) for r in self._db.all(
+            "SELECT id, url, secret, events, created_at FROM webhook_endpoints "
+            "WHERE merchant_id = :merchant_id AND active = 1", self._t.scope())]
+
+    def remove(self, endpoint_id: str) -> bool:
+        return self._db.execute(
+            "UPDATE webhook_endpoints SET active = 0 "
+            "WHERE merchant_id = :merchant_id AND id = :id AND active = 1",
+            self._t.scope(id=endpoint_id)).rowcount > 0
+
+    def new_events(self, endpoint: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Audit rows this endpoint has not looked at, moving its cursor on."""
+        rows = [dict(r) for r in self._db.all(
+            "SELECT seq, kind, order_id, payload_json, created_at FROM audit_log "
+            "WHERE merchant_id = :merchant_id AND seq > :after "
+            "ORDER BY seq LIMIT 500",
+            self._t.scope(after=int(endpoint["events"])))]
+        if rows:
+            # `events` holds the cursor; every endpoint receives every event.
+            self._db.execute(
+                "UPDATE webhook_endpoints SET events = :c "
+                "WHERE merchant_id = :merchant_id AND id = :id",
+                self._t.scope(id=endpoint["id"], c=str(rows[-1]["seq"])))
+        return rows
+
+    def queue(self, endpoint_id: str, event: str, order_id: Optional[str],
+              body: str, signature: str) -> None:
+        self._db.insert("webhook_deliveries", {
+            "id": self._t.runtime.new_id("delivery"),
+            "merchant_id": self._t.merchant_id, "endpoint_id": endpoint_id,
+            "event": event, "order_id": order_id, "payload_json": body,
+            "signature": signature, "created_at": self._t.runtime.stamp()})
+
+    def pending(self, *, limit: int = 100) -> List[Dict[str, Any]]:
+        return [dict(r) for r in self._db.all(
+            "SELECT d.id, d.payload_json, d.event, e.url, e.secret "
+            "FROM webhook_deliveries d JOIN webhook_endpoints e "
+            "ON e.id = d.endpoint_id WHERE d.merchant_id = :merchant_id "
+            "AND d.delivered_at IS NULL AND d.attempts < :max AND e.active = 1 "
+            "ORDER BY d.created_at, d.id LIMIT :lim",
+            self._t.scope(max=self.MAX_ATTEMPTS, lim=limit))]
+
+    def record(self, delivery_id: str, status_code: Optional[int],
+               error: str = "") -> None:
+        ok = status_code is not None and 200 <= status_code < 300
+        self._db.execute(
+            "UPDATE webhook_deliveries SET attempts = attempts + 1, "
+            "status_code = :s, error = :e, delivered_at = :at "
+            "WHERE merchant_id = :merchant_id AND id = :id",
+            self._t.scope(id=delivery_id, s=status_code, e=error[:300],
+                          at=self._t.runtime.stamp() if ok else None))
+
+    def replay(self, delivery_id: str) -> bool:
+        return self._db.execute(
+            "UPDATE webhook_deliveries SET attempts = 0, delivered_at = NULL "
+            "WHERE merchant_id = :merchant_id AND id = :id",
+            self._t.scope(id=delivery_id)).rowcount > 0
+
+    def log(self, *, limit: int = 100) -> List[Dict[str, Any]]:
+        return [dict(r) for r in self._db.all(
+            "SELECT id, endpoint_id, event, order_id, attempts, status_code, "
+            "error, created_at, delivered_at FROM webhook_deliveries "
+            "WHERE merchant_id = :merchant_id ORDER BY created_at DESC, id DESC "
+            "LIMIT :lim", self._t.scope(lim=limit))]

@@ -555,6 +555,15 @@ def _validate_ppm(value: int, name: str) -> None:
         raise ValueError("%s must be within 0..%d, got %d" % (name, PPM, value))
 
 
+ACTION_BY_CAUSE = {
+    Cause.ADDRESS_DEFECT: ActionKind.ADDRESS_REPAIR,
+    Cause.UNREACHABLE_CONTACT: ActionKind.CONTACT_VERIFY,
+    Cause.WEAK_INTENT: ActionKind.PREPAID_CONVERSION,
+    Cause.REPEAT_RETURNER: ActionKind.CANCEL,
+    Cause.NOT_SERVICEABLE: ActionKind.PREPAID_CONVERSION,
+}
+
+
 def evaluate_gate(
     config: MerchantConfig,
     order: Order,
@@ -602,14 +611,7 @@ def evaluate_gate(
     loss = loss_on_rto(config, value)
     total_swing = swing(config, value)
     no_op_micro = weigh(-loss, p_rto) + weigh(margin, complement_ppm(p_rto))
-    action_by_cause = {
-        Cause.ADDRESS_DEFECT: ActionKind.ADDRESS_REPAIR,
-        Cause.UNREACHABLE_CONTACT: ActionKind.CONTACT_VERIFY,
-        Cause.WEAK_INTENT: ActionKind.PREPAID_CONVERSION,
-        Cause.REPEAT_RETURNER: ActionKind.CANCEL,
-        Cause.NOT_SERVICEABLE: ActionKind.PREPAID_CONVERSION,
-    }
-    action = action_by_cause.get(diagnosis.cause)
+    action = ACTION_BY_CAUSE.get(diagnosis.cause)
     if action is None:
         return GateVerdict(p_rto_ppm=p_rto, cause=diagnosis.cause,
                            reason="cause does not have a configured action",

@@ -17,7 +17,9 @@ The repository is an uncommitted Python backend foundation. The deleted `/landin
 - Hash-chained audit events: `precourier/audit.py`.
 - Indian phone and PIN/geography helpers: `precourier/pii.py`, `precourier/geo.py`.
 - Isolated synthetic world and truth database: `precourier/worldgen/`.
-- Current test suite: 209 passing tests after the current implementation slice.
+- Current test suite: 245 passing tests.
+- Added December 2026: trained and calibrated risk models (logistic and boosted trees) with a registry, promotion gate and rollback; effectiveness learning from outcomes; signed webhooks with retry and replay; LLM or rule address extraction; buyer consent and opt-out API; demo shop, simulated carrier and Telegram demo channel.
+- Not built: WhatsApp, SMS, Razorpay, Shopify or WooCommerce, live carriers, team roles, console onboarding, policy and model-health pages, multi-language messages. No model has been trained on real orders.
 
 ## Partial or absent
 

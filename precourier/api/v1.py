@@ -12,6 +12,7 @@ order.
 
 from __future__ import annotations
 
+import secrets
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -25,11 +26,13 @@ from ..money import format_paise, to_bps, to_paise
 from ..pii import normalise_phone
 from ..runtime import format_ts, parse_ts
 from ..verify import merge_address, verify_address_patch
+from .. import delivery, ml
+from ..extract import extract_address
 from ..reporting import roi_report
 from ..historical import HistoricalImportError, project_csv
 from ..store.repo import (ActionRepo, BuyerRepo, Conflict, DecisionRepo,
-                          MessageRepo, NotFound, OrderRepo, OutcomeRepo,
-                          ReasoningRepo)
+                          MessageRepo, ModelRepo, NotFound, OrderRepo,
+                          OutcomeRepo, ReasoningRepo, WebhookRepo)
 from ..tenancy import (ApiKeyRecord, Tenant, issue_api_key, list_api_keys,
                        save_config, revoke_api_key)
 from . import schemas
@@ -347,6 +350,12 @@ def inbound_message(request: Request, order_id: str,
     """Persist a buyer reply before applying its verified structured proposal."""
     app_state = state_of(request)
     channel = _enum(Channel, payload.channel, "channel")
+    # Extraction may call a model, so it happens before the lock is taken.
+    proposed = None
+    if payload.address is None and states.read_reply(payload.body)[1] == "unknown":
+        found = extract_address(payload.body)
+        if found:
+            proposed = schemas.AddressIn(**found)
     with app_state.lock:
         with Idempotent(tenant, "POST /v1/orders/messages/inbound", key,
                         {"order_id": order_id,
@@ -368,10 +377,16 @@ def inbound_message(request: Request, order_id: str,
 
                 resolution = None
                 address = None
+                patch = payload.address
+                if patch is None and proposed is not None:
+                    latest = DecisionRepo(tenant).latest(order.id)
+                    if (order.state.value == "awaiting_buyer" and latest
+                            and latest.action is ActionKind.ADDRESS_REPAIR):
+                        patch = proposed
                 if intent == "cancel":
                     resolution = states.Resolution.CANCELLED_BY_BUYER
-                elif payload.address is not None:
-                    address = _verified_address(tenant, order, payload.address)
+                elif patch is not None:
+                    address = _verified_address(tenant, order, patch)
                     resolution = states.Resolution.ADDRESS_CORRECTED
                 elif intent == "confirm":
                     latest = DecisionRepo(tenant).latest(order.id)
@@ -696,3 +711,100 @@ def set_buyer_consent(request: Request, payload: schemas.ConsentIn,
         buyer = buyers.get(buyer.id)
     return {"buyer_id": buyer.id, "consent": buyer.consent,
             "never_contact": buyer.never_contact}
+
+
+# ==========================================================================
+# the model
+# ==========================================================================
+
+@router.get("/models", summary="Model registry, calibration and active version")
+def list_models(request: Request,
+                tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        repo = ModelRepo(tenant)
+        return {"models": repo.all(),
+                "labels_available": len(repo.training_examples()),
+                "labels_required": tenant.config.min_labels_to_train,
+                "fallback": "rule-v1" if repo.active() is None else None}
+
+
+@router.post("/models/train",
+             summary="Train on this merchant's outcomes; promote if calibrated")
+def train_model(request: Request,
+                tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        examples = ModelRepo(tenant).training_examples()
+    if len(examples) < tenant.config.min_labels_to_train:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            "%d labelled orders, %d required"
+                            % (len(examples), tenant.config.min_labels_to_train))
+    try:
+        result = ml.train(examples,
+                          max_ece_ppm=tenant.config.max_ece_to_promote_ppm)
+    except ValueError as exc:
+        raise HTTPException(HTTP_422, str(exc))
+    promote = result["promotable"] and result["winner"] != "rule"
+    with state_of(request).lock:
+        version = ModelRepo(tenant).register(result, promote=promote)
+    return {"version": version, "winner": result["winner"],
+            "promoted": promote, "metrics": result["metrics"]}
+
+
+@router.post("/models/rollback", summary="Return to the rule score")
+def rollback_model(request: Request,
+                   tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        ModelRepo(tenant).retire()
+    return {"active": "rule-v1"}
+
+
+# ==========================================================================
+# webhooks
+# ==========================================================================
+
+@router.post("/webhooks", summary="Register an endpoint; the secret is shown once")
+def add_webhook(request: Request, payload: schemas.WebhookIn,
+                tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    try:
+        url = delivery.check_url(payload.url)
+    except ValueError as exc:
+        raise HTTPException(HTTP_422, str(exc))
+    secret = "whsec_" + secrets.token_hex(24)
+    with state_of(request).lock:
+        endpoint_id = WebhookRepo(tenant).add(url, secret)
+    return {"id": endpoint_id, "url": url, "secret": secret}
+
+
+@router.get("/webhooks", summary="Endpoints and recent deliveries")
+def list_webhooks(request: Request,
+                  tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        repo = WebhookRepo(tenant)
+        return {"endpoints": [{"id": e["id"], "url": e["url"]}
+                              for e in repo.endpoints()],
+                "deliveries": repo.log()}
+
+
+@router.delete("/webhooks/{endpoint_id}", summary="Stop delivering to an endpoint")
+def remove_webhook(request: Request, endpoint_id: str,
+                   tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        if not WebhookRepo(tenant).remove(endpoint_id):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such endpoint")
+    return {"removed": True}
+
+
+@router.post("/webhooks/deliver", summary="Deliver pending events now")
+def deliver_webhooks(request: Request,
+                     tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    return {"delivered": delivery.deliver(tenant, lock=state_of(request).lock)}
+
+
+@router.post("/webhooks/deliveries/{delivery_id}/replay",
+             summary="Queue one delivery again")
+def replay_webhook(request: Request, delivery_id: str,
+                   tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        if not WebhookRepo(tenant).replay(delivery_id):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such delivery")
+    return {"queued": True}

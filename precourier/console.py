@@ -32,7 +32,7 @@ CONSOLE_HTML = r'''<!doctype html>
     button.secondary { background:#fff; color:var(--ink); border-color:var(--line); }
     main { max-width:1240px; margin:24px auto; padding:0 20px; }
     .status { color:var(--muted); min-height:24px; }
-    .metrics { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin:12px 0 20px; }
+    .metrics { display:grid; grid-template-columns:repeat(5,1fr); gap:12px; margin:12px 0 20px; }
     .metric, .panel { background:#fff; border:1px solid var(--line); border-radius:10px; }
     .metric { padding:16px; }
     .metric small, .eyebrow { color:var(--muted); text-transform:uppercase; letter-spacing:.09em;
@@ -87,6 +87,7 @@ CONSOLE_HTML = r'''<!doctype html>
       <div class="metric"><small>Realised ledger</small><strong id="ledger-net">-</strong></div>
       <div class="metric"><small>Action spend</small><strong id="action-spend">-</strong></div>
       <div class="metric"><small>Audit chain</small><strong id="audit-status">-</strong></div>
+      <div class="metric"><small>Risk model</small><strong id="model-status">-</strong><small id="model-note"></small></div>
     </section>
     <section class="workspace">
       <div class="panel"><div class="panel-head"><h2>Decision queue</h2>
@@ -135,7 +136,11 @@ CONSOLE_HTML = r'''<!doctype html>
           <div class="badges"><span class="badge">${esc(order.state)}</span><span class="badge">${esc(order.mode)}</span>
             <span class="badge ${score.p_rto_ppm >= 500000 ? 'red' : 'green'}">RTO ${esc(score.p_rto_ppm ? (score.p_rto_ppm / 10000).toFixed(1) + '%' : 'not scored')}</span>
             <span class="badge">Cause ${esc(diagnosis.cause || 'uncertain')}</span></div>
-          <div class="grid"><div class="card"><h3>Gate arithmetic</h3><dl>
+          <div class="badges"><button type="button" data-act="release">Release now</button>
+            <button type="button" class="secondary" data-act="cancel">Cancel order</button></div>
+          <div class="grid"><div class="card"><h3>Gate arithmetic</h3>
+          <pre>${esc(gate.threshold_explanation || 'No threshold computed.')}
+= ${((latest.threshold_ppm || 0) / 10000).toFixed(1)}%  vs  this order ${((score.p_rto_ppm || 0) / 10000).toFixed(1)}%</pre><dl>
             <dt>Margin M</dt><dd>${money(gate.margin_paise)}</dd><dt>RTO loss L</dt><dd>${money(gate.loss_paise)}</dd>
             <dt>Swing</dt><dd>${money(gate.swing_paise)}</dd><dt>Threshold</dt><dd>${esc(latest.threshold_ppm || 0)} ppm</dd>
             <dt>Expected delta</dt><dd>${esc(latest.expected_delta_micro || 0)} micro</dd><dt>Action</dt><dd>${esc(latest.action || 'no_action')}</dd>
@@ -145,6 +150,20 @@ CONSOLE_HTML = r'''<!doctype html>
           <div class="card"><h3>Conversation</h3>${messages.length ? `<pre>${esc(messages.map((m) => `${m.direction} [${m.channel}]\n${m.body}`).join('\n\n'))}</pre>` : '<p>No messages recorded.</p>'}</div>
           <div class="card"><h3>Lifecycle</h3><ol class="timeline">${transitions.map((t) => `<li><b>${esc(t.from)} → ${esc(t.to)}</b><small>${esc(t.at)} · ${esc(t.reason)}</small></li>`).join('') || '<li>No transitions.</li>'}</ol></div></div>`;
       }
+      async function post(path, payload) {
+        const response = await fetch(path, {method: 'POST', body: JSON.stringify(payload),
+          headers: {...headers(), 'Content-Type': 'application/json'}});
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.detail || body.error);
+        return body;
+      }
+      $('detail').addEventListener('click', async (event) => {
+        const act = event.target.dataset.act; if (!act) return;
+        const reason = window.prompt(`Reason to ${act} this order (recorded in the audit log)`);
+        if (!reason) return;
+        try { await post(`/v1/orders/${encodeURIComponent(state.selected)}/${act}`, {reason});
+          await loadQueue(); } catch (error) { setStatus(error.message, true); }
+      });
       async function loadOrder(id) { state.selected = id; try {
         const order = await get(`/v1/orders/${encodeURIComponent(id)}`); renderDetail(order); await loadQueue();
       } catch (error) { setStatus(error.message, true); } }
@@ -152,6 +171,10 @@ CONSOLE_HTML = r'''<!doctype html>
         const report = await get('/v1/reports/roi'); $('ledger-net').textContent = money(report.net_paise);
         $('action-spend').textContent = money(report.action_spend_paise);
         const audit = await get('/v1/audit'); $('audit-status').textContent = audit.verification?.ok ? 'verified' : 'broken';
+        const models = await get('/v1/models');
+        const active = models.models.find((m) => m.active);
+        $('model-status').textContent = active ? active.kind : 'rules';
+        $('model-note').textContent = `${models.labels_available} / ${models.labels_required} labels to train`;
         if (state.selected) { const order = await get(`/v1/orders/${encodeURIComponent(state.selected)}`); renderDetail(order); }
         setStatus(`Connected. ${body.orders?.length || 0} recent order(s) loaded.`);
       }

@@ -42,14 +42,15 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import guards
+from . import guards, ml
 from .audit import AuditKind
 from .domain import (ActionKind, Address, Buyer, CONTACT_ACTIONS, Cause,
                      Channel, Evidence, HOLDING_STATES, Mode, Order,
                      OrderState, PAID_ACTIONS, TERMINAL_STATES, path_to)
-from .money import Micro, Paise, Ppm
-from .store.repo import (ActionRepo, BuyerRepo, DecisionRepo, LedgerRepo,
-                          MessageRepo, NotFound, OrderRepo, OutboxRepo)
+from .money import Micro, Paise, Ppm, prob_to_ppm
+from .store.repo import (ActionRepo, BuyerRepo, DecisionRepo,
+                         EffectivenessRepo, LedgerRepo, MessageRepo, ModelRepo,
+                         NotFound, OrderRepo, OutboxRepo)
 from .tenancy import Tenant
 
 #: Where the detail of a fail-open goes. The audit log records that one happened and
@@ -166,7 +167,8 @@ class RuleDecider(Decider):
 
     def decide(self, tenant: Tenant, order: Order, buyer: Buyer) -> Verdict:
         from .geo import REFERENCE
-        from .intelligence import (build_features, diagnose, evaluate_gate,
+        from .intelligence import (ACTION_BY_CAUSE, build_features, diagnose,
+                                   evaluate_gate,
                                    restrict_to_mvp, rule_risk_score)
         from .guards import month_start
 
@@ -188,9 +190,23 @@ class RuleDecider(Decider):
                 order.address.pincode),
             cod_serviceable=serviceable, carrier_validation=validation)
         score = rule_risk_score(features, model_version=self._model_version)
+        active = ModelRepo(tenant).active()
+        if active is not None:
+            version, artefact = active
+            try:
+                probability = ml.predict(
+                    artefact, features.first_pass_mapping(), score.p_rto_ppm)
+                score = dataclasses.replace(
+                    score, p_rto_ppm=prob_to_ppm(probability),
+                    model_version=version)
+            except Exception:                     # noqa: BLE001
+                log.exception("model %s failed; using the rule score", version)
         diagnosis = diagnose(features)
+        action = ACTION_BY_CAUSE.get(diagnosis.cause)
         gate = restrict_to_mvp(evaluate_gate(
             tenant.config, order, score, diagnosis,
+            effectiveness_ppm=EffectivenessRepo(tenant).ppm(
+                action, diagnosis.cause.value) if action else 550_000,
             spent_this_month_paise=LedgerRepo(tenant).spend_since(
                 month_start(tenant))))
         return dataclasses.replace(

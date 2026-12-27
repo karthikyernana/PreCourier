@@ -244,6 +244,10 @@ class ConsentIn(_Strict):
         return self
 
 
+class WebhookIn(_Strict):
+    url: str = Field(min_length=1, max_length=2000)
+
+
 class ApiKeyCreateIn(_Strict):
     mode: str = "test"
     label: str = ""

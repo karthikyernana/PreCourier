@@ -12,7 +12,19 @@ order intake -> observable rule risk -> cause evidence -> ledger gate
   -> append-only address revision -> release -> delivered/RTO outcome -> report
 ```
 
-The default application uses a deterministic rule model and no outbound provider. It does not call WhatsApp, SMS, Telegram, carriers, stores, or payment providers. Synthetic backtest results are labelled synthetic and are not customer evidence. The simulated channel exists only in automated verification tests and is not selected by a normal application launch.
+The default application uses a deterministic rule model and no message channel. Signed webhooks go to endpoints a merchant registers, an LLM is called only when `LLM_BASE_URL` is set, and Telegram only by the demo when configured. There is no WhatsApp, SMS, store, live carrier or payment integration. Synthetic backtest results are labelled synthetic and are not customer evidence. The simulated channel exists only in automated verification tests and is not selected by a normal application launch.
+
+## Try it
+
+```bash
+python3 -m venv .venv
+./.venv/bin/pip install -r requirements-dev.txt
+./.venv/bin/python -m precourier.demo
+```
+
+It prints a test key. Paste it into `http://127.0.0.1:8000/shop` to place an order and reply to it, then into `/console` to see the decision. For messages on a real phone, message your Telegram bot once and set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` before starting.
+
+`python -m precourier.train` trains and calibrates the risk model on the synthetic world. A merchant's own model is trained with `POST /v1/models/train` once they have enough outcomes; it is promoted only if calibrated, and the rule score is the fallback.
 
 ## Run
 
