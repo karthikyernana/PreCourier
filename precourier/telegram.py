@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
@@ -71,3 +72,33 @@ class TelegramActor(Actor):
                     and message.get("text")):
                 texts.append(str(message["text"]))
         return texts
+
+
+def main(call: Callable[[str, str, Dict[str, Any]], Any] = bot_call) -> int:
+    """Print the chat ids that have messaged the bot: `python -m precourier.telegram`."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        print("Set TELEGRAM_BOT_TOKEN first.")
+        return 1
+    try:
+        updates = call(token, "getUpdates", {"timeout": 0})
+    except Exception as exc:                      # noqa: BLE001
+        # The URL holds the token, so print the type only.
+        print("Telegram call failed (%s). Check the token and your connection."
+              % type(exc).__name__)
+        return 1
+    chats = {}
+    for update in updates:
+        chat = (update.get("message") or {}).get("chat") or {}
+        if "id" in chat:
+            chats[chat["id"]] = chat.get("first_name") or chat.get("title") or ""
+    if not chats:
+        print("No messages yet. Send your bot any message, then run this again.")
+        return 1
+    for chat_id, name in chats.items():
+        print("TELEGRAM_CHAT_ID=%s  (%s)" % (chat_id, name))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

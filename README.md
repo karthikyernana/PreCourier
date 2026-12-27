@@ -22,7 +22,7 @@ python3 -m venv .venv
 ./.venv/bin/python -m precourier.demo
 ```
 
-It prints a test key. Paste it into `http://127.0.0.1:8000/shop` to place an order and reply to it, then into `/console` to see the decision. For messages on a real phone, message your Telegram bot once and set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` before starting.
+It prints a test key. Paste it into `http://127.0.0.1:8000/shop` to place an order and reply to it, then into `/console` to see the decision. For messages on a real phone: create a bot with @BotFather, send it a message, set `TELEGRAM_BOT_TOKEN`, run `python -m precourier.telegram` to get your chat ID, set `TELEGRAM_CHAT_ID`, then start the demo.
 
 `python -m precourier.train` trains and calibrates the risk model on the synthetic world. A merchant's own model is trained with `POST /v1/models/train` once they have enough outcomes; it is promoted only if calibrated, and the rule score is the fallback.
 
