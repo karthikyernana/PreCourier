@@ -134,6 +134,14 @@ class Database:
             ddl = handle.read()
         # executescript() commits any open transaction, so it runs outside `tx`.
         self._conn.executescript(ddl)
+        # `IF NOT EXISTS` does not add columns to a database made earlier.
+        have = {r["name"] for r in self._conn.execute(
+            "PRAGMA table_info(merchant_config)").fetchall()}
+        for column in ("holdout_rate_percent", "prepaid_enabled"):
+            if column not in have:
+                self._conn.execute(
+                    "ALTER TABLE merchant_config ADD COLUMN %s "
+                    "INTEGER NOT NULL DEFAULT 0" % column)
         row = self._conn.execute(
             "SELECT MAX(version) AS v FROM schema_version").fetchone()
         if row is None or row["v"] is None:

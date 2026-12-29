@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from typing import Any, Dict, List, Optional
 
 from .ledger import margin_on_delivery
@@ -84,3 +86,39 @@ def _exceptions(tenant: Tenant, *, since: Optional[str]) -> List[Dict[str, Any]]
 
 
 __all__ = ["REPORT_VERSION", "roi_report"]
+
+
+MIN_PER_GROUP = 100
+
+
+def incrementality(tenant: Tenant) -> Dict[str, Any]:
+    """Compare actionable orders that were acted on with the control group.
+
+    Every order the gate wanted to act on is counted, whether or not a guard then
+    stopped the message, so the two groups differ only by the random assignment.
+    """
+    latest = {}
+    for row in OrderRepo(tenant).experiment_rows():
+        inputs = json.loads(row["gate_inputs_json"])
+        if "would_have" in inputs and row["kind"] != "cancelled":
+            latest[row["order_id"]] = (bool(inputs["holdout"]), row)
+    groups = {}
+    for name, held in (("acted", False), ("control", True)):
+        rows = [r for h, r in latest.values() if h is held]
+        n = len(rows)
+        groups[name] = {
+            "orders": n,
+            "rto_rate_ppm": sum(r["kind"] == "rto" for r in rows)
+                            * 1_000_000 // n if n else None,
+            "net_per_order_paise":
+                sum(int(r["net_paise"] or 0) for r in rows) // n if n else None}
+    enough = min(g["orders"] for g in groups.values()) >= MIN_PER_GROUP
+    return {
+        "holdout_rate_percent": tenant.config.holdout_rate_percent,
+        **groups,
+        "enough_data": enough,
+        "net_gain_per_order_paise": (
+            groups["acted"]["net_per_order_paise"]
+            - groups["control"]["net_per_order_paise"]) if enough else None,
+        "note": "No significance test is applied; small differences may be noise.",
+    }

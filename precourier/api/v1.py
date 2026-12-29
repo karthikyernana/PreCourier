@@ -12,9 +12,11 @@ order.
 
 from __future__ import annotations
 
+import json
 import secrets
 from typing import Any, Dict, List, Optional
 
+from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from .. import states
@@ -27,14 +29,16 @@ from ..pii import normalise_phone
 from ..runtime import format_ts, parse_ts
 from ..verify import merge_address, verify_address_patch
 from .. import delivery, ml
+from ..webhooks import verify_payload
 from ..extract import extract_address
-from ..reporting import roi_report
+from ..reporting import incrementality, roi_report
 from ..historical import HistoricalImportError, project_csv
 from ..store.repo import (ActionRepo, BuyerRepo, Conflict, DecisionRepo,
                           MessageRepo, ModelRepo, NotFound, OrderRepo,
-                          OutcomeRepo, ReasoningRepo, WebhookRepo)
+                          OutcomeRepo, PaymentRepo, ReasoningRepo,
+                          WebhookRepo)
 from ..tenancy import (ApiKeyRecord, Tenant, issue_api_key, list_api_keys,
-                       save_config, revoke_api_key)
+                       save_config, revoke_api_key, load_tenant)
 from . import schemas
 from .deps import (HTTP_422, Idempotent, get_tenant, idempotency_key,
                    state_of)
@@ -66,7 +70,9 @@ def _config_out(tenant: Tenant) -> Dict[str, Any]:
         quiet_hours_start=config.quiet_hours_start,
         quiet_hours_end=config.quiet_hours_end,
         tz_offset_minutes=config.tz_offset_minutes,
-        origin_pincode=config.origin_pincode).model_dump()
+        origin_pincode=config.origin_pincode,
+        holdout_rate_percent=config.holdout_rate_percent,
+        prepaid_enabled=config.prepaid_enabled).model_dump()
 
 
 def _key_out(record: ApiKeyRecord, plaintext: Optional[str] = None) -> Dict[str, Any]:
@@ -99,7 +105,8 @@ def _updated_config(tenant: Tenant, payload: schemas.ConfigUpdateIn) -> Merchant
         "auto_cancel_enabled", "max_hold_minutes", "reply_window_hours",
         "decision_latency_budget_ms", "quiet_hours_start", "quiet_hours_end",
         "tz_offset_minutes", "max_paid_actions_per_order",
-        "max_messages_per_buyer_24h", "origin_pincode")
+        "max_messages_per_buyer_24h", "origin_pincode",
+        "holdout_rate_percent", "prepaid_enabled")
     for name in direct:
         value = getattr(payload, name)
         if value is not None:
@@ -168,6 +175,13 @@ def _verified_address(tenant: Tenant, order: Any,
         raise HTTPException(
             HTTP_422, "%s: %s" % (verification.code, verification.detail))
     return merged
+
+
+def _payment_out(link: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if link is None:
+        return None
+    return {"url": link["url"], "amount_paise": link["amount_paise"],
+            "paid_at": link["paid_at"]}
 
 
 def _resolve_order_id(tenant: Tenant, order_id: Optional[str],
@@ -300,6 +314,7 @@ def get_order(request: Request, order_id: str,
                  "incentive_paise": a.incentive_paise, "at": a.created_at}
                 for a in actions],
             messages=messages,
+            payment=_payment_out(PaymentRepo(tenant).for_order(order_id)),
             outcome=None if outcome is None else {
                 "kind": outcome.kind.value, "reported_at": outcome.reported_at,
                 "carrier_reason": outcome.carrier_reason,
@@ -607,6 +622,14 @@ def mistakes(request: Request,
         return {"orders": OrderRepo(tenant).costliest_returns()}
 
 
+@router.get("/reports/incrementality",
+            summary="Acted-on orders against the control group")
+def read_incrementality(request: Request,
+                        tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        return incrementality(tenant)
+
+
 @router.get("/reports/roi", summary="Read the merchant ROI report")
 def get_roi_report(request: Request, tenant: Tenant = Depends(get_tenant),
                    arm: str = "live", since: Optional[str] = None
@@ -817,3 +840,39 @@ def replay_webhook(request: Request, delivery_id: str,
         if not WebhookRepo(tenant).replay(delivery_id):
             raise HTTPException(status.HTTP_404_NOT_FOUND, "no such delivery")
     return {"queued": True}
+
+
+# ==========================================================================
+# payments
+# ==========================================================================
+
+@router.post("/payments/razorpay/{merchant_id}",
+             summary="Razorpay webhook, authenticated by its signature")
+async def razorpay_webhook(request: Request,
+                           merchant_id: str) -> Dict[str, str]:
+    """No API key: Razorpay signs the body. No time window: it retries for a day,
+    and applying the same payment twice does nothing."""
+    app_state = state_of(request)
+    provider = app_state.payments
+    if provider is None or merchant_id != provider.merchant_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no payment account")
+    body = await request.body()
+    signature = request.headers.get("x-razorpay-signature", "")
+    if not signature or not verify_payload(provider.webhook_secret, body,
+                                           signature):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bad signature")
+    try:
+        event = json.loads(body)
+        if event["event"] != "payment_link.paid":
+            return {"result": "ignored"}
+        link = event["payload"]["payment_link"]["entity"]
+        link_id, amount = str(link["id"]), int(link["amount_paid"])
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(HTTP_422, "not a payment link event")
+
+    def apply() -> str:
+        with app_state.lock:
+            tenant = load_tenant(app_state.db, app_state.runtime, merchant_id)
+            return app_state.service(tenant).record_payment(link_id, amount)
+
+    return {"result": await run_in_threadpool(apply)}

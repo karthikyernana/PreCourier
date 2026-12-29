@@ -96,6 +96,13 @@ class MerchantConfig:
     reply_window_hours: int = 4
     decision_latency_budget_ms: int = 5000     # p95 target with no buyer contact
 
+    # ---- opt-in features ---------------------------------------------------
+    #: Percentage of actionable orders deliberately left alone, so the effect of
+    #: acting can be measured. Those orders forgo whatever the action would save.
+    holdout_rate_percent: int = 0
+    #: Offer prepaid conversion. Also needs payment keys on the server.
+    prepaid_enabled: bool = False
+
     # ---- guardrails (PRD section 5) --------------------------------------
     quiet_hours_start: int = 21                # local hour, inclusive
     quiet_hours_end: int = 8                   # local hour, exclusive
@@ -171,6 +178,8 @@ class MerchantConfig:
         if self.max_hold_minutes <= 0:
             raise ConfigError("max_hold_minutes must be positive; fulfilment must "
                               "always be released eventually")
+        if not 0 <= self.holdout_rate_percent <= 50:
+            raise ConfigError("holdout_rate_percent must be within 0..50")
         if not 0 <= self.quiet_hours_start <= 23 or not 0 <= self.quiet_hours_end <= 23:
             raise ConfigError("quiet hours must be hours of a day")
         if self.max_paid_actions_per_order < 1:

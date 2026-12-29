@@ -24,6 +24,7 @@ _EVENTS = {
     "decision.made": "decision.made", "action.attempted": "action.taken",
     "address.patched": "order.repaired", "order.released": "order.released",
     "order.auto_released": "order.released",
+    "payment.received": "payment.received",
 }
 _BY_STATE = {"cancelled": "order.cancelled", "escalated": "escalation.raised"}
 

@@ -200,12 +200,19 @@ CONSOLE_HTML = r'''<!doctype html>
         ['return_freight', 'return_freight_paise'], ['failed_attempt_fee', 'failed_attempt_fee_paise'],
         ['goodwill_cost', 'goodwill_cost_paise'], ['max_incentive', 'max_incentive_paise'],
         ['monthly_incentive_budget', 'monthly_incentive_budget_paise']];
-      const NUMBERS = ['max_hold_minutes', 'quiet_hours_start', 'quiet_hours_end', 'max_messages_per_buyer_24h'];
+      const NUMBERS = ['holdout_rate_percent', 'max_hold_minutes', 'quiet_hours_start', 'quiet_hours_end', 'max_messages_per_buyer_24h'];
       const PAGES = {
         async money() {
           const roi = await get('/v1/reports/roi');
           const wrong = await get('/v1/reports/mistakes');
-          return `<h3>Ledger by reason</h3>${table(['Reason', 'Amount'],
+          const test = await get('/v1/reports/incrementality');
+          const group = (name, g) => [name, g.orders, g.rto_rate_ppm === null ? '-' : percent(g.rto_rate_ppm),
+            g.net_per_order_paise === null ? '-' : money(g.net_per_order_paise)];
+          return `<h3>Control group (${esc(test.holdout_rate_percent)}% left alone)</h3>
+            ${table(['Group', 'Orders', 'Return rate', 'Net per order'], [group('Acted on', test.acted), group('Control', test.control)])}
+            <p>${esc(test.enough_data ? 'Difference per order: ' + money(test.net_gain_per_order_paise) + '. ' + test.note
+              : 'Not enough orders in both groups to compare yet.')}</p>
+            <h3>Ledger by reason</h3>${table(['Reason', 'Amount'],
               Object.entries(roi.ledger_by_reason_paise).map(([k, v]) => [k, money(v)]))}
             <h3>Where it was wrong: costliest returns</h3>${table(['Order', 'Value', 'Net', 'Action', 'Why'],
               wrong.orders.map((o) => [o.order_id, money(o.value_paise), money(o.net_paise), o.action, o.reason]))}`;
@@ -217,7 +224,8 @@ CONSOLE_HTML = r'''<!doctype html>
               ${field('gross_margin_rate', c.gross_margin_bps / 10000)}
               ${RUPEES.map(([name, key]) => field(name, (c[key] || 0) / 100)).join('')}</div>
             <h3>Holds and messaging</h3><div class="fields">${NUMBERS.map((n) => field(n, c[n])).join('')}
-              ${field('mode', c.mode)}</div><p><button>Save policy</button></p></form>
+              ${field('mode', c.mode)}
+              <div><label>prepaid_enabled</label><input type="checkbox" name="prepaid_enabled" data-was="${c.prepaid_enabled}" ${c.prepaid_enabled ? 'checked' : ''}></div></div><p><button>Save policy</button></p></form>
             <form id="optout-form"><h3>Never contact</h3><input name="phone" placeholder="Mobile number">
               <button>Opt this buyer out</button></form>`;
         },
@@ -262,7 +270,9 @@ CONSOLE_HTML = r'''<!doctype html>
         try {
           if (form.id === 'policy-form') {
             const changes = {};
-            form.querySelectorAll('input').forEach((input) => { if (input.value !== input.dataset.was)
+            form.querySelectorAll('input').forEach((input) => {
+              if (input.type === 'checkbox') { if (String(input.checked) !== input.dataset.was) changes[input.name] = input.checked; }
+              else if (input.value !== input.dataset.was)
               changes[input.name] = NUMBERS.includes(input.name) ? Number(input.value) : input.value; });
             await patch(changes); await show('policy'); setStatus('Policy saved.');
           } else if (form.id === 'optout-form') {

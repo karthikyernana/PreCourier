@@ -225,6 +225,8 @@ class ConfigUpdateIn(_Strict):
                                                     le=100)
     default_channel: Optional[str] = None
     origin_pincode: Optional[str] = None
+    holdout_rate_percent: Optional[int] = Field(default=None, ge=0, le=50)
+    prepaid_enabled: Optional[bool] = None
 
 
 class ConsentIn(_Strict):
@@ -278,6 +280,8 @@ class ConfigOut(BaseModel):
     quiet_hours_end: int
     tz_offset_minutes: int
     origin_pincode: str
+    holdout_rate_percent: int
+    prepaid_enabled: bool
 
 
 class ApiKeyOut(BaseModel):
@@ -353,6 +357,7 @@ class OrderOut(BaseModel):
     diagnoses: List[Dict[str, Any]] = Field(default_factory=list)
     actions: List[Dict[str, Any]] = Field(default_factory=list)
     messages: List[Dict[str, Any]] = Field(default_factory=list)
+    payment: Optional[Dict[str, Any]] = None
     outcome: Optional[Dict[str, Any]] = None
 
 

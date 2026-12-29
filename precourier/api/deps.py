@@ -66,6 +66,8 @@ class AppState:
     #: data to be disclosed as synthetic wherever it is displayed -- a demo that
     #: looks like production data is a lie by omission.
     synthetic: bool = False
+    #: A `razorpay.Razorpay`, or None when no payment keys are configured.
+    payments: Any = None
     build: str = "precourier-p0"
 
     def service(self, tenant: Tenant, *, arm: str = "live") -> "states.OrderService":

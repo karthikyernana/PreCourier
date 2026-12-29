@@ -15,7 +15,7 @@ import hashlib
 import json
 import math
 import re
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import FrozenSet, Any, Dict, Optional, Sequence, Tuple
 
 from .config import MerchantConfig
 from .domain import (ActionKind, Buyer, Cause, Diagnosis, Evidence, Order,
@@ -682,9 +682,10 @@ MVP_DISABLED_ACTIONS = frozenset((
     ActionKind.PREPAID_CONVERSION, ActionKind.PART_PAYMENT, ActionKind.CANCEL))
 
 
-def restrict_to_mvp(verdict: GateVerdict) -> GateVerdict:
+def restrict_to_mvp(verdict: GateVerdict, *,
+                    allow: FrozenSet[ActionKind] = frozenset()) -> GateVerdict:
     """Drop disabled actions. Production and the backtest both go through here."""
-    if verdict.action not in MVP_DISABLED_ACTIONS:
+    if verdict.action not in MVP_DISABLED_ACTIONS - allow:
         return verdict
     return dataclasses.replace(
         verdict, action=ActionKind.NO_ACTION, incentive_paise=0,

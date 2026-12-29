@@ -9,7 +9,7 @@
 
 ## Evidence
 
-The original backend suite passed 168 tests at inspection. The current suite passes 255 tests (see CURRENT-STATE) and covers foundation invariants plus deterministic intelligence, the default simulated address-repair flow, verification rejection, backtest reproducibility, ROI reporting, and audit/health surfaces. The landing-page source referenced by old `.agents` handoffs is absent. The PRD appendix preserves its product requirements and marks the frontend claims as historical, not runtime evidence.
+The original backend suite passed 168 tests at inspection. The current suite passes 263 tests (see CURRENT-STATE) and covers foundation invariants plus deterministic intelligence, the default simulated address-repair flow, verification rejection, backtest reproducibility, ROI reporting, and audit/health surfaces. The landing-page source referenced by old `.agents` handoffs is absent. The PRD appendix preserves its product requirements and marks the frontend claims as historical, not runtime evidence.
 
 ## Safe next task
 

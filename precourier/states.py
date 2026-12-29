@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import hashlib
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -47,10 +48,10 @@ from .audit import AuditKind
 from .domain import (ActionKind, Address, Buyer, CONTACT_ACTIONS, Cause,
                      Channel, Evidence, HOLDING_STATES, Mode, Order,
                      OrderState, PAID_ACTIONS, TERMINAL_STATES, path_to)
-from .money import Micro, Paise, Ppm, prob_to_ppm
+from .money import Micro, Paise, Ppm, format_paise, prob_to_ppm
 from .store.repo import (ActionRepo, BuyerRepo, DecisionRepo,
                          EffectivenessRepo, LedgerRepo, MessageRepo, ModelRepo,
-                         NotFound, OrderRepo, OutboxRepo)
+                         NotFound, OrderRepo, OutboxRepo, PaymentRepo)
 from .tenancy import Tenant
 
 #: Where the detail of a fail-open goes. The audit log records that one happened and
@@ -105,6 +106,8 @@ class Verdict:
     feature_payload: Optional[Dict[str, Any]] = None
     risk_score: Any = None
     diagnosis: Any = None
+    #: Set by the payment actor once a link exists, for the message to carry.
+    payment_url: str = ""
 
 
 class Decider:
@@ -158,12 +161,15 @@ class RuleDecider(Decider):
     """
 
     def __init__(self, *, reference: Any = None,
-                 model_version: str = "rule-v1", carrier: Any = None) -> None:
+                 model_version: str = "rule-v1", carrier: Any = None,
+                 payments: bool = False) -> None:
         self._reference = reference
         self._model_version = model_version
         #: Optional `adapters.CarrierAdapter`. No vendor ships in this build. It is
         #: called inside the decision transaction, so it must answer from a cache.
         self._carrier = carrier
+        #: Whether a payment provider is wired, so a link can actually be made.
+        self._payments = payments
 
     def decide(self, tenant: Tenant, order: Order, buyer: Buyer) -> Verdict:
         from .geo import REFERENCE
@@ -203,16 +209,38 @@ class RuleDecider(Decider):
                 log.exception("model %s failed; using the rule score", version)
         diagnosis = diagnose(features)
         action = ACTION_BY_CAUSE.get(diagnosis.cause)
+        allow = (frozenset((ActionKind.PREPAID_CONVERSION,))
+                 if self._payments and tenant.config.prepaid_enabled
+                 else frozenset())
         gate = restrict_to_mvp(evaluate_gate(
             tenant.config, order, score, diagnosis,
             effectiveness_ppm=EffectivenessRepo(tenant).ppm(
                 action, diagnosis.cause.value) if action else 550_000,
             spent_this_month_paise=LedgerRepo(tenant).spend_since(
-                month_start(tenant))))
+                month_start(tenant))), allow=allow)
+        verdict = gate.to_verdict()
+        rate = tenant.config.holdout_rate_percent
+        if rate and verdict.action is not ActionKind.NO_ACTION:
+            held = in_control_group(tenant.merchant_id, order.id, rate)
+            inputs = {**verdict.gate_inputs, "holdout": held,
+                      "would_have": verdict.action.value}
+            verdict = dataclasses.replace(verdict, gate_inputs=inputs)
+            if held:
+                verdict = dataclasses.replace(
+                    verdict, action=ActionKind.NO_ACTION, incentive_paise=0,
+                    hold_minutes=None,
+                    reason="control group: %s was left out on purpose"
+                           % inputs["would_have"])
         return dataclasses.replace(
-            gate.to_verdict(),
+            verdict,
             feature_payload=features.first_pass_mapping(), risk_score=score,
             diagnosis=diagnosis)
+
+
+def in_control_group(merchant_id: str, order_id: str, percent: int) -> bool:
+    """A stable pseudo-random assignment, so a retry lands in the same group."""
+    digest = hashlib.sha256(("%s:%s" % (merchant_id, order_id)).encode())
+    return int(digest.hexdigest()[:8], 16) % 100 < percent
 
 
 # ==========================================================================
@@ -335,6 +363,9 @@ class SimulatedActor(Actor):
 
 def _simulated_message(order: Order, verdict: Verdict) -> str:
     """English with Hindi beneath: no buyer language preference is stored."""
+    if verdict.payment_url:
+        return ("%s\n\nऑनलाइन भुगतान यहाँ करें: %s\nकैश ऑन डिलीवरी रखने के लिए हाँ लिखें।"
+                % (_english_message(order, verdict), verdict.payment_url))
     hindi = {
         ActionKind.ADDRESS_REPAIR:
             "कृपया अपना फ्लैट/मकान नंबर, इलाका और पास की पहचान भेजें। पता सही हो तो "
@@ -346,6 +377,12 @@ def _simulated_message(order: Order, verdict: Verdict) -> str:
 
 
 def _english_message(order: Order, verdict: Verdict) -> str:
+    if verdict.payment_url:
+        off = (" and save %s" % format_paise(verdict.incentive_paise)
+               if verdict.incentive_paise else "")
+        return ("PreCourier simulated message for order %s: pay online%s at %s, "
+                "or reply YES to keep cash on delivery, or CANCEL."
+                % (order.id, off, verdict.payment_url))
     if verdict.action is ActionKind.ADDRESS_REPAIR:
         return ("PreCourier simulated message for order %s: please reply with "
                 "your flat/house number, locality and landmark so we can verify "
@@ -918,6 +955,35 @@ class OrderService:
             except Exception as exc:            # noqa: BLE001
                 released.append(self._fail_open(order.id, exc))
         return released
+
+    def record_payment(self, link_id: str, amount_paid: Paise) -> str:
+        """Apply a verified "paid" callback. Safe to receive any number of times.
+
+        A payment that arrives late is still recorded, and announced, so that
+        nobody collects cash for a paid parcel.
+        """
+        payments = PaymentRepo(self._t)
+        with self._t.db.tx():
+            link = payments.find(link_id)
+            if link is None:
+                return "unknown_link"
+            if link["paid_at"]:
+                return "duplicate"
+            if amount_paid < link["amount_paise"]:
+                return "underpaid"
+            payments.mark_paid(link_id)
+            order = self.orders.get(link["order_id"])
+            late = order.state not in HOLDING_STATES
+            self._t.audit.append(
+                self._t.merchant_id, "payment.received",
+                {"order_id": order.id, "amount_paise": amount_paid,
+                 "late": late, "refund_needed":
+                     order.state is OrderState.CANCELLED},
+                order_id=order.id, actor="payment_provider")
+        if late:
+            return "paid_late"
+        self.resolve(order.id, Resolution.CONVERTED_TO_PREPAID)
+        return "paid"
 
     def current(self, order_id: str, *, reason: str) -> Disposition:
         """Where an order stands now, without moving it."""

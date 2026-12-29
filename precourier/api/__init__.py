@@ -38,7 +38,7 @@ from fastapi.responses import JSONResponse
 from fastapi.responses import HTMLResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .. import delivery, states
+from .. import delivery, razorpay, states
 from ..audit import AuditLog
 from ..runtime import Runtime, SystemClock
 from ..store.db import SCHEMA_VERSION, Database
@@ -67,6 +67,7 @@ def create_app(*, db: Optional[Database] = None,
                actor: Optional[states.Actor] = None,
                db_path: Optional[str] = None,
                synthetic: bool = False,
+               payments: Optional[razorpay.Razorpay] = None,
                sweeper: Optional[bool] = None) -> FastAPI:
     """Build the app.
 
@@ -85,11 +86,15 @@ def create_app(*, db: Optional[Database] = None,
     if sweeper is None:
         sweeper = isinstance(runtime.clock, SystemClock)
 
+    payments = payments or razorpay.from_env()
+    actor = actor if actor is not None else states.NoChannelActor()
+    if payments is not None:
+        actor = razorpay.PaymentActor(actor, payments)
     app_state = AppState(
         db=db, runtime=runtime, audit=AuditLog(db, runtime),
-        decider=decider if decider is not None else states.RuleDecider(),
-        actor=actor if actor is not None else states.NoChannelActor(),
-        synthetic=synthetic)
+        decider=decider if decider is not None
+        else states.RuleDecider(payments=payments is not None),
+        actor=actor, synthetic=synthetic, payments=payments)
 
     app = FastAPI(
         title="PreCourier",

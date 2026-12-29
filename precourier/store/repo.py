@@ -745,6 +745,18 @@ class OrderRepo:
             "GROUP BY o.id ORDER BY net_paise, o.id LIMIT :lim",
             self._t.scope(lim=limit))]
 
+    def experiment_rows(self) -> List[Dict[str, Any]]:
+        """Every decision with its order's outcome and live-arm money."""
+        return [dict(r) for r in self._db.all(
+            "SELECT d.order_id, d.gate_inputs_json, x.kind, "
+            "(SELECT SUM(l.amount_paise) FROM ledger_entries l "
+            " WHERE l.order_id = d.order_id AND l.merchant_id = d.merchant_id "
+            " AND l.arm = 'live') AS net_paise "
+            "FROM decisions d JOIN outcomes x ON x.order_id = d.order_id "
+            "AND x.merchant_id = d.merchant_id "
+            "WHERE d.merchant_id = :merchant_id ORDER BY d.created_at",
+            self._t.scope())]
+
     def count_by_state(self) -> Dict[str, int]:
         return {str(r["state"]): int(r["n"]) for r in self._db.all(
             "SELECT state, COUNT(*) AS n FROM orders "
@@ -1496,6 +1508,9 @@ class OutcomeRepo:
         reported_at = reported_at or now
 
         with self._db.tx():
+            paid = PaymentRepo(self._t).for_order(order_id)
+            if kind is OutcomeKind.DELIVERED and paid and paid["paid_at"]:
+                kind = OutcomeKind.PREPAID_DELIVERED
             existing = self.find(order_id)
             if existing is not None:
                 if existing.kind is kind:
@@ -1580,7 +1595,9 @@ class OutcomeRepo:
         return int(self._db.scalar(
             "SELECT COALESCE(SUM(incentive_paise), 0) FROM actions "
             "WHERE merchant_id = :merchant_id AND order_id = :o "
-            "  AND status = 'succeeded'",
+            "  AND status = 'succeeded' AND (kind <> 'prepaid_conversion' "
+            "  OR EXISTS (SELECT 1 FROM payment_links p WHERE p.order_id = :o "
+            "  AND p.merchant_id = :merchant_id AND p.paid_at IS NOT NULL))",
             self._t.scope(o=order_id), default=0))
 
     def find(self, order_id: str) -> Optional[Outcome]:
@@ -1777,6 +1794,42 @@ class EffectivenessRepo:
         value = ((prior * self.PRIOR_PPM + prevented * 1_000_000)
                  // (prior + expected))
         return max(50_000, min(900_000, value))
+
+
+class PaymentRepo:
+    """Payment links and whether they were paid."""
+
+    def __init__(self, tenant: Tenant) -> None:
+        self._t = tenant
+        self._db = tenant.db
+
+    def add(self, link_id: str, order_id: str, amount_paise: Paise,
+            url: str) -> None:
+        self._db.insert("payment_links", {
+            "id": link_id, "merchant_id": self._t.merchant_id,
+            "order_id": order_id, "amount_paise": amount_paise, "url": url,
+            "created_at": self._t.runtime.stamp()})
+
+    def find(self, link_id: str) -> Optional[Dict[str, Any]]:
+        row = self._db.one(
+            "SELECT * FROM payment_links "
+            "WHERE merchant_id = :merchant_id AND id = :id",
+            self._t.scope(id=link_id))
+        return dict(row) if row is not None else None
+
+    def for_order(self, order_id: str) -> Optional[Dict[str, Any]]:
+        """The paid link if there is one, else the latest."""
+        row = self._db.one(
+            "SELECT * FROM payment_links WHERE merchant_id = :merchant_id "
+            "AND order_id = :o ORDER BY (paid_at IS NULL), created_at DESC LIMIT 1",
+            self._t.scope(o=order_id))
+        return dict(row) if row is not None else None
+
+    def mark_paid(self, link_id: str) -> None:
+        self._db.execute(
+            "UPDATE payment_links SET paid_at = :at "
+            "WHERE merchant_id = :merchant_id AND id = :id AND paid_at IS NULL",
+            self._t.scope(id=link_id, at=self._t.runtime.stamp()))
 
 
 class WebhookRepo:

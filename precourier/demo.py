@@ -14,7 +14,7 @@ import threading
 import time
 import urllib.request
 
-from . import states
+from . import razorpay, states
 from .api import create_app
 from .carrier import SimulatedCarrier
 from .config import kolam_config
@@ -33,13 +33,16 @@ def build(path: str, actor: states.Actor = None):
     # Quiet hours off, or an evening demo sends nothing.
     config = kolam_config(merchant_id="demo").replace(
         mode=Mode.GATEWAY, quiet_hours_start=0, quiet_hours_end=0,
-        max_messages_per_buyer_24h=50)
+        max_messages_per_buyer_24h=50,
+        prepaid_enabled=razorpay.from_env() is not None)
     tenant = provision_merchant(db, runtime, "Demo shop", merchant_id="demo",
                                 config=config)
     key, _ = issue_api_key(tenant, label="demo")
     app = create_app(
         db=db, runtime=runtime, actor=actor or states.SimulatedActor(),
-        decider=states.RuleDecider(carrier=SimulatedCarrier()), synthetic=True)
+        decider=states.RuleDecider(carrier=SimulatedCarrier(),
+                                   payments=razorpay.from_env() is not None),
+        synthetic=True)
     return app, key
 
 
