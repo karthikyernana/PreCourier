@@ -17,7 +17,7 @@ input:not([type=checkbox]){width:100%}button{background:#1464f4;color:#fff;margi
 .note{color:#61738d;font-size:13px}
 </style></head><body>
 <h1>Demo shop</h1>
-<p class="note">Demonstration only. Use a test key. Messages are simulated: nothing is sent to a phone.</p>
+<p class="note">Demonstration only. Use a test key. Messages are simulated unless the demo was started with Telegram.</p>
 <form id="order">
 <label>Test API key<input id="key" type="password" required></label>
 <label>Mobile<input id="phone" value="9876543210" required></label>
@@ -38,6 +38,7 @@ input:not([type=checkbox]){width:100%}button{background:#1464f4;color:#fff;margi
 (() => {
   const $ = (id) => document.getElementById(id);
   let order = '';
+  let timer;
   async function call(method, path, payload) {
     const response = await fetch(path, {method, body: payload && JSON.stringify(payload),
       headers: {'Authorization': `Bearer ${$('key').value.trim()}`, 'Content-Type': 'application/json'}});
@@ -51,6 +52,16 @@ input:not([type=checkbox]){width:100%}button{background:#1464f4;color:#fff;margi
     $('out').hidden = false;
     $('out').textContent = `Order ${order}\nState: ${result.state}\n${result.release ? 'Label may be printed.' : 'Do not print the label yet.'}\n\n${thread}`;
     $('reply').hidden = result.state !== 'awaiting_buyer';
+    // A reply can arrive from the phone, so keep checking while the order waits.
+    clearTimeout(timer);
+    if (result.state === 'awaiting_buyer') timer = setTimeout(refresh, 3000);
+  }
+  async function refresh() {
+    try {
+      const found = await call('GET', `/v1/orders/${order}`);
+      const printable = ['released_for_dispatch', 'shipped', 'delivered', 'rto'];
+      await show({state: found.state, release: printable.includes(found.state)});
+    } catch (error) { fail(error); }
   }
   const fail = (error) => { $('out').hidden = false; $('out').textContent = error.message; };
   $('order').addEventListener('submit', async (event) => { event.preventDefault(); try {
