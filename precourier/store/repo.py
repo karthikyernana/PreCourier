@@ -726,6 +726,25 @@ class OrderRepo:
         n = int(row["n"])
         return int(row["rtos"]) * 1_000_000 // n if n >= minimum else 0
 
+    def costliest_returns(self, *, limit: int = 10) -> List[Dict[str, Any]]:
+        """Returned orders by rupees lost, with what was decided about each."""
+        return [dict(r) for r in self._db.all(
+            "SELECT o.id AS order_id, o.value_paise, "
+            "SUM(l.amount_paise) AS net_paise, "
+            "(SELECT d.action FROM decisions d WHERE d.order_id = o.id "
+            " AND d.merchant_id = o.merchant_id "
+            " ORDER BY d.created_at DESC LIMIT 1) AS action, "
+            "(SELECT d.reason FROM decisions d WHERE d.order_id = o.id "
+            " AND d.merchant_id = o.merchant_id "
+            " ORDER BY d.created_at DESC LIMIT 1) AS reason "
+            "FROM orders o JOIN outcomes x ON x.order_id = o.id "
+            "AND x.merchant_id = o.merchant_id "
+            "JOIN ledger_entries l ON l.order_id = o.id "
+            "AND l.merchant_id = o.merchant_id AND l.arm = 'live' "
+            "WHERE o.merchant_id = :merchant_id AND x.kind = 'rto' "
+            "GROUP BY o.id ORDER BY net_paise, o.id LIMIT :lim",
+            self._t.scope(lim=limit))]
+
     def count_by_state(self) -> Dict[str, int]:
         return {str(r["state"]): int(r["n"]) for r in self._db.all(
             "SELECT state, COUNT(*) AS n FROM orders "

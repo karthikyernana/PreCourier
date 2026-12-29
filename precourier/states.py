@@ -229,6 +229,16 @@ _CONFIRM = re.compile(
     r"|((the |my )?(address|number) is (correct|right))")
 
 
+# Matched against the whole reply only: `\b` does not work around Devanagari marks.
+_HINDI_CONFIRM = frozenset((
+    "हाँ", "हां", "जी", "हाँ जी", "हां जी", "सही है", "ji", "haan ji", "sahi hai"))
+_HINDI_CANCEL = frozenset((
+    "रद्द", "रद्द करें", "रद्द करो", "रद्द कर दो", "कैंसल", "कैंसिल",
+    "कैंसल करो", "नहीं चाहिए", "nahi chahiye", "nahin chahiye"))
+_HINGLISH_NEGATED = re.compile(
+    r"\bcancel\s+(mat|na|nahi|nahin)\b|\b(mat|na|nahi|nahin)\s+cancel\b")
+
+
 def read_reply(body: str) -> Tuple[bool, str]:
     """`(opted_out, intent)`, intent being "cancel", "confirm" or "unknown".
 
@@ -237,6 +247,13 @@ def read_reply(body: str) -> Tuple[bool, str]:
     """
     text = " ".join(body.casefold().replace("\u2019", "'").split())
     opted_out = bool(_OPT_OUT.search(text))
+    whole = text.strip(" .!?,।")
+    if whole in _HINDI_CANCEL:
+        return opted_out, "cancel"
+    if whole in _HINDI_CONFIRM:
+        return opted_out, "confirm"
+    if _HINGLISH_NEGATED.search(text):
+        return opted_out, "unknown"
     if _CANCEL.search(text) and not _NEGATED_CANCEL.search(text):
         return opted_out, "cancel"
     if _CONFIRM.fullmatch(re.sub(r"[^a-z ]+", "", text).strip()):
@@ -317,7 +334,18 @@ class SimulatedActor(Actor):
 
 
 def _simulated_message(order: Order, verdict: Verdict) -> str:
-    """Keep the demo channel useful without claiming a live provider send."""
+    """English with Hindi beneath: no buyer language preference is stored."""
+    hindi = {
+        ActionKind.ADDRESS_REPAIR:
+            "कृपया अपना फ्लैट/मकान नंबर, इलाका और पास की पहचान भेजें। पता सही हो तो "
+            "हाँ लिखें, ऑर्डर रद्द करना हो तो CANCEL लिखें।",
+        ActionKind.CONTACT_VERIFY:
+            "कृपया पुष्टि करें कि डिलीवरी के लिए यह मोबाइल नंबर सही है (हाँ लिखें)।",
+    }.get(verdict.action, "कृपया डिलीवरी की पुष्टि करें।")
+    return "%s\n\n%s" % (_english_message(order, verdict), hindi)
+
+
+def _english_message(order: Order, verdict: Verdict) -> str:
     if verdict.action is ActionKind.ADDRESS_REPAIR:
         return ("PreCourier simulated message for order %s: please reply with "
                 "your flat/house number, locality and landmark so we can verify "

@@ -598,6 +598,14 @@ def run_backtest(request: Request, payload: Optional[schemas.HistoricalBacktestI
     return run(seed=seed, n_orders=orders, include_sensitivity=sensitivity)
 
 
+@router.get("/reports/mistakes",
+            summary="Where it was wrong: the costliest returned orders")
+def mistakes(request: Request,
+             tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        return {"orders": OrderRepo(tenant).costliest_returns()}
+
+
 @router.get("/reports/roi", summary="Read the merchant ROI report")
 def get_roi_report(request: Request, tenant: Tenant = Depends(get_tenant),
                    arm: str = "live", since: Optional[str] = None
