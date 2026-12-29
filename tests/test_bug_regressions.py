@@ -233,3 +233,17 @@ def test_concurrent_writes_leave_the_audit_chain_intact(tmp_path):
         thread.join()
     assert set(codes) == {200}
     assert tenant.audit.verify(tenant.merchant_id).ok
+
+
+def test_an_order_that_was_never_held_cannot_be_resolved():
+    """Found by the earlier stage 0 review (pull request 1)."""
+    from precourier.store.repo import OrderRepo
+
+    tenant, client = _app()
+    first = OrderRepo(tenant).get(_order(client).json()["order_id"])
+    raw = OrderRepo(tenant).create(
+        buyer_id=first.buyer_id, value_paise=120_000,
+        address=Address(line1="Flat 1"), mode=Mode.GATEWAY)
+    response = client.post("/v1/orders/%s/resolve" % raw.id,
+                           json={"resolution": "address_confirmed"})
+    assert response.status_code == 422, response.text

@@ -333,6 +333,7 @@ def resolve_order(request: Request, order_id: str,
             except NotFound:
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "no such order")
             except ValueError as exc:
+                slot.store({"detail": str(exc)}, status_code=HTTP_422)
                 raise HTTPException(HTTP_422, str(exc))
             body = _decision_out(disposition)
             slot.store(body)
