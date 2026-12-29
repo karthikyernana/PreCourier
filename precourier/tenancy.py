@@ -109,6 +109,7 @@ class Tenant:
     config: MerchantConfig
     audit: AuditLog
     key_mode: str = "test"
+    role: str = "owner"
 
     @property
     def is_live(self) -> bool:
@@ -381,13 +382,18 @@ class ApiKeyRecord:
     created_at: str
     last_used_at: Optional[str] = None
     revoked_at: Optional[str] = None
+    role: str = "owner"
 
     @property
     def active(self) -> bool:
         return self.revoked_at is None
 
 
-def issue_api_key(tenant: Tenant, *, mode: str = "test",
+#: owner: everything. ops: run orders, not settings or secrets. viewer: read.
+ROLES = ("owner", "ops", "viewer")
+
+
+def issue_api_key(tenant: Tenant, *, mode: str = "test", role: str = "owner",
                   label: str = "") -> Tuple[str, ApiKeyRecord]:
     """Mint a key. Returns `(plaintext, record)`.
 
@@ -395,23 +401,26 @@ def issue_api_key(tenant: Tenant, *, mode: str = "test",
     way in and not stored. The caller shows it once and discards it; the console
     displays it on the creation screen and never again.
     """
+    if role not in ROLES:
+        raise TenantError("role must be one of %s" % ", ".join(ROLES))
     plaintext = mint_api_key(mode)
     now = tenant.runtime.stamp()
     record = ApiKeyRecord(
         id=tenant.runtime.new_id("api_key"), merchant_id=tenant.merchant_id,
         key_prefix=key_prefix(plaintext), mode=mode, label=label,
-        created_at=now)
+        created_at=now, role=role)
 
     with tenant.db.tx():
         tenant.db.insert("api_keys", {
             "id": record.id, "merchant_id": record.merchant_id,
             "key_hash": tenant.runtime.hash_secret(plaintext),
             "key_prefix": record.key_prefix, "mode": mode, "label": label,
-            "created_at": now})
+            "role": role, "created_at": now})
         # `key_prefix` is safe to log; the plaintext is not, and is absent here.
         tenant.audit.append(tenant.merchant_id, AuditKind.API_KEY_ISSUED,
                             {"api_key_id": record.id, "mode": mode,
-                             "label": label, "key_prefix": record.key_prefix},
+                             "label": label, "key_prefix": record.key_prefix,
+                             "role": role},
                             actor="merchant")
     return plaintext, record
 
@@ -436,14 +445,15 @@ def revoke_api_key(tenant: Tenant, api_key_id: str) -> None:
 def list_api_keys(tenant: Tenant) -> List[ApiKeyRecord]:
     rows = tenant.db.all(
         "SELECT id, merchant_id, key_prefix, mode, label, created_at, "
-        "       last_used_at, revoked_at "
+        "       last_used_at, revoked_at, role "
         "FROM api_keys WHERE merchant_id = :merchant_id "
         "ORDER BY created_at DESC", tenant.scope())
     return [ApiKeyRecord(
         id=str(r["id"]), merchant_id=str(r["merchant_id"]),
         key_prefix=str(r["key_prefix"]), mode=str(r["mode"]),
         label=str(r["label"]), created_at=str(r["created_at"]),
-        last_used_at=r["last_used_at"], revoked_at=r["revoked_at"])
+        last_used_at=r["last_used_at"], revoked_at=r["revoked_at"],
+        role=str(r["role"]))
         for r in rows]
 
 
@@ -462,7 +472,7 @@ def authenticate(db: Database, runtime: Runtime, plaintext: str) -> Tenant:
         raise AuthError("invalid credentials")
 
     row = db.one(
-        "SELECT k.id, k.merchant_id, k.mode, k.revoked_at, "
+        "SELECT k.id, k.merchant_id, k.mode, k.revoked_at, k.role, "
         "       m.name AS merchant_name, m.status AS merchant_status "
         "FROM api_keys k JOIN merchants m ON m.id = k.merchant_id "
         "WHERE k.key_hash = :h "
@@ -483,4 +493,5 @@ def authenticate(db: Database, runtime: Runtime, plaintext: str) -> Tenant:
 
     return Tenant(merchant_id=merchant_id, name=str(row["merchant_name"]),
                   db=db, runtime=runtime, config=load_config(db, merchant_id),
-                  audit=AuditLog(db, runtime), key_mode=str(row["mode"]))
+                  audit=AuditLog(db, runtime), key_mode=str(row["mode"]),
+                  role=str(row["role"]))

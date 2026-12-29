@@ -68,6 +68,10 @@ class AppState:
     synthetic: bool = False
     #: A `razorpay.Razorpay`, or None when no payment keys are configured.
     payments: Any = None
+    #: A `whatsapp.WhatsApp`, or None.
+    whatsapp: Any = None
+    #: Configured `stores.Store` objects by platform.
+    stores: Dict[str, Any] = dataclasses.field(default_factory=dict)
     build: str = "precourier-p0"
 
     def service(self, tenant: Tenant, *, arm: str = "live") -> "states.OrderService":
@@ -107,11 +111,29 @@ def bearer_token(
                         headers={"WWW-Authenticate": "Bearer"})
 
 
+#: Changing these needs an owner: they alter money, secrets or the model.
+_OWNER_ONLY = ("/v1/merchant/", "/v1/webhooks", "/v1/models")
+
+
+def _permitted(role: str, method: str, path: str) -> bool:
+    if role == "owner":
+        return True
+    if path.startswith("/v1/merchant/api-keys"):
+        return False
+    if method == "GET":
+        return role in ("ops", "viewer")
+    return role == "ops" and not path.startswith(_OWNER_ONLY)
+
+
 def get_tenant(request: Request, token: str = Depends(bearer_token)) -> Tenant:
     app_state = state_of(request)
     try:
         with app_state.lock:
-            return authenticate(app_state.db, app_state.runtime, token)
+            tenant = authenticate(app_state.db, app_state.runtime, token)
+        if not _permitted(tenant.role, request.method, request.url.path):
+            raise HTTPException(status.HTTP_403_FORBIDDEN,
+                                "a %s key cannot do this" % tenant.role)
+        return tenant
     except AuthError:
         # No detail. See the module docstring: the difference between an unknown
         # key and a revoked one is information an attacker wants and a legitimate

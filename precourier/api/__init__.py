@@ -39,11 +39,13 @@ from fastapi.responses import HTMLResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .. import delivery, razorpay, states
+from .. import stores as store_config
+from .. import whatsapp as wa
 from ..audit import AuditLog
 from ..runtime import Runtime, SystemClock
 from ..store.db import SCHEMA_VERSION, Database
 from ..tenancy import list_merchants, load_tenant
-from . import schemas, v1
+from . import channels, protect, schemas, v1
 from .deps import HTTP_422, AppState
 from ..console import CONSOLE_HTML
 from ..storefront import SHOP_HTML
@@ -68,6 +70,8 @@ def create_app(*, db: Optional[Database] = None,
                db_path: Optional[str] = None,
                synthetic: bool = False,
                payments: Optional[razorpay.Razorpay] = None,
+               whatsapp: Optional[wa.WhatsApp] = None,
+               stores: Optional[Dict[str, Any]] = None,
                sweeper: Optional[bool] = None) -> FastAPI:
     """Build the app.
 
@@ -87,14 +91,19 @@ def create_app(*, db: Optional[Database] = None,
         sweeper = isinstance(runtime.clock, SystemClock)
 
     payments = payments or razorpay.from_env()
-    actor = actor if actor is not None else states.NoChannelActor()
+    whatsapp = whatsapp or wa.from_env()
+    if actor is None:
+        actor = (wa.WhatsAppActor(whatsapp) if whatsapp is not None
+                 else states.NoChannelActor())
     if payments is not None:
         actor = razorpay.PaymentActor(actor, payments)
     app_state = AppState(
         db=db, runtime=runtime, audit=AuditLog(db, runtime),
         decider=decider if decider is not None
         else states.RuleDecider(payments=payments is not None),
-        actor=actor, synthetic=synthetic, payments=payments)
+        actor=actor, synthetic=synthetic, payments=payments,
+        whatsapp=whatsapp,
+        stores=stores if stores is not None else store_config.from_env())
 
     app = FastAPI(
         title="PreCourier",
@@ -107,9 +116,11 @@ def create_app(*, db: Optional[Database] = None,
     )
     app.state.precourier = app_state
     app.include_router(v1.router)
+    app.include_router(channels.router)
 
     _install_handlers(app)
     _install_latency_header(app)
+    protect.install(app)
     _install_health(app)
     app.add_api_route("/console", lambda: HTMLResponse(CONSOLE_HTML),
                      methods=["GET"], include_in_schema=False)

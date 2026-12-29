@@ -757,6 +757,17 @@ class OrderRepo:
             "WHERE d.merchant_id = :merchant_id ORDER BY d.created_at",
             self._t.scope())]
 
+    def latest_replyable(self, phone: str) -> Optional[str]:
+        """The newest order a reply from this number could be about."""
+        row = self._db.one(
+            "SELECT o.id FROM orders o JOIN buyers b ON b.id = o.buyer_id "
+            "AND b.merchant_id = o.merchant_id "
+            "WHERE o.merchant_id = :merchant_id AND b.phone_hash = :h "
+            "AND o.state IN ('awaiting_buyer', 'released_for_dispatch') "
+            "ORDER BY (o.state = 'awaiting_buyer') DESC, o.created_at DESC LIMIT 1",
+            self._t.scope(h=phone_hash(phone, pepper=self._t.runtime.pepper)))
+        return str(row["id"]) if row is not None else None
+
     def count_by_state(self) -> Dict[str, int]:
         return {str(r["state"]): int(r["n"]) for r in self._db.all(
             "SELECT state, COUNT(*) AS n FROM orders "

@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
     label        TEXT NOT NULL DEFAULT '',
     created_at   TEXT NOT NULL,
     last_used_at TEXT,
-    revoked_at   TEXT
+    revoked_at   TEXT,
+    role         TEXT NOT NULL DEFAULT 'owner'
 );
 CREATE INDEX IF NOT EXISTS api_keys_merchant ON api_keys(merchant_id);
 

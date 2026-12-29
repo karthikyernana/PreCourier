@@ -251,6 +251,7 @@ class WebhookIn(_Strict):
 
 
 class ApiKeyCreateIn(_Strict):
+    role: str = "owner"
     mode: str = "test"
     label: str = ""
 
@@ -287,6 +288,7 @@ class ConfigOut(BaseModel):
 class ApiKeyOut(BaseModel):
     id: str
     key_prefix: str
+    role: str = "owner"
     mode: str
     label: str
     created_at: str

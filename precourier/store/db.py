@@ -142,6 +142,10 @@ class Database:
                 self._conn.execute(
                     "ALTER TABLE merchant_config ADD COLUMN %s "
                     "INTEGER NOT NULL DEFAULT 0" % column)
+        if "role" not in {r["name"] for r in self._conn.execute(
+                "PRAGMA table_info(api_keys)").fetchall()}:
+            self._conn.execute("ALTER TABLE api_keys ADD COLUMN role "
+                               "TEXT NOT NULL DEFAULT 'owner'")
         row = self._conn.execute(
             "SELECT MAX(version) AS v FROM schema_version").fetchone()
         if row is None or row["v"] is None:

@@ -2,7 +2,7 @@
 
 ## Existing evidence
 
-The original baseline suite contained 168 passing tests (263 now) across API, audit, guards, ledger, orders, and tenancy. It proves the current foundation but not the missing product layers.
+The original baseline suite contained 168 passing tests (271 now) across API, audit, guards, ledger, orders, and tenancy. It proves the current foundation but not the missing product layers.
 
 ## MVP additions
 

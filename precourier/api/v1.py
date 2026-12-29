@@ -38,7 +38,7 @@ from ..store.repo import (ActionRepo, BuyerRepo, Conflict, DecisionRepo,
                           OutcomeRepo, PaymentRepo, ReasoningRepo,
                           WebhookRepo)
 from ..tenancy import (ApiKeyRecord, Tenant, issue_api_key, list_api_keys,
-                       save_config, revoke_api_key, load_tenant)
+                       save_config, revoke_api_key, load_tenant, ROLES)
 from . import schemas
 from .deps import (HTTP_422, Idempotent, get_tenant, idempotency_key,
                    state_of)
@@ -78,6 +78,7 @@ def _config_out(tenant: Tenant) -> Dict[str, Any]:
 def _key_out(record: ApiKeyRecord, plaintext: Optional[str] = None) -> Dict[str, Any]:
     return schemas.ApiKeyOut(
         id=record.id, key_prefix=record.key_prefix, mode=record.mode,
+        role=record.role,
         label=record.label, created_at=record.created_at,
         revoked_at=record.revoked_at, plaintext=plaintext).model_dump()
 
@@ -694,11 +695,14 @@ def create_api_key(request: Request, payload: schemas.ApiKeyCreateIn,
                    tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
     if payload.mode not in ("test", "live"):
         raise HTTPException(HTTP_422, "mode must be test or live")
+    if payload.role not in ROLES:
+        raise HTTPException(HTTP_422, "role must be owner, ops or viewer")
     if payload.mode == "live" and not tenant.is_live:
         raise HTTPException(status.HTTP_403_FORBIDDEN,
                             "a test key cannot issue a live key")
     with state_of(request).lock:
         plaintext, record = issue_api_key(tenant, mode=payload.mode,
+                                          role=payload.role,
                                           label=payload.label)
     return _key_out(record, plaintext)
 
@@ -716,9 +720,10 @@ def delete_api_key(request: Request, api_key_id: str,
         if target.mode == "live" and not tenant.is_live:
             raise HTTPException(status.HTTP_403_FORBIDDEN,
                                 "a test key cannot revoke a live key")
-        if len(active) == 1:
+        if target.role == "owner" and sum(
+                r.role == "owner" for r in active.values()) == 1:
             raise HTTPException(status.HTTP_409_CONFLICT,
-                                "cannot revoke the last active key")
+                                "cannot revoke the last active owner key")
         revoke_api_key(tenant, api_key_id)
     return {"revoked": True, "api_key_id": api_key_id}
 
