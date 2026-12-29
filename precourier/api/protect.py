@@ -23,6 +23,11 @@ _HEADERS = {
 }
 
 
+_CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self' "
+        "'unsafe-inline'; object-src 'none'; base-uri 'none'; "
+        "form-action 'self'; frame-ancestors 'none'")
+
+
 class _Limiter:
     """Fixed one-minute windows, per caller, in memory."""
 
@@ -69,6 +74,10 @@ def install(app: FastAPI) -> None:
                     request.headers.get("authorization", "")):
                 return refuse(429, "rate_limited", "too many requests")
         response = await call_next(request)
+        # Only our own files may run. The API reference and the demo shop load
+        # scripts of their own.
+        if request.url.path not in ("/docs", "/shop"):
+            response.headers.setdefault("Content-Security-Policy", _CSP)
         for name, value in _HEADERS.items():
             response.headers.setdefault(name, value)
         return response

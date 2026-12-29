@@ -9,7 +9,7 @@ import sqlite3
 import pytest
 from fastapi.testclient import TestClient
 
-from precourier.admin import backup, main as admin
+from precourier.admin import main as admin
 from precourier.api import create_app
 from precourier.domain import Channel, Mode
 from precourier.runtime import CountingIds, Runtime, SimClock
@@ -112,7 +112,7 @@ def _event(text, message_id="wamid.in1", sender="919876543210"):
 
 def _deliver(client, body, secret=b"appsecret"):
     sign = hmac.new(secret, body, hashlib.sha256).hexdigest()
-    return client.post("/v1/channels/whatsapp", content=body,
+    return client.post("/v1/channels/whatsapp/m1", content=body,
                        headers={"X-Hub-Signature-256": "sha256=" + sign})
 
 
@@ -142,9 +142,9 @@ def test_whatsapp_handshake_and_number_format():
     _, client = _channel_app(Channel.WHATSAPP, whatsapp=_whatsapp([]))
     query = {"hub.mode": "subscribe", "hub.verify_token": "verify",
              "hub.challenge": "42"}
-    assert client.get("/v1/channels/whatsapp", params=query).text == "42"
+    assert client.get("/v1/channels/whatsapp/m1", params=query).text == "42"
     query["hub.verify_token"] = "no"
-    assert client.get("/v1/channels/whatsapp",
+    assert client.get("/v1/channels/whatsapp/m1",
                       params=query).status_code == 403
     assert recipient("098765 43210") == "919876543210"
 
@@ -165,7 +165,9 @@ def test_rate_limit_size_limit_and_headers(monkeypatch):
 def test_production_refuses_unsafe_settings():
     with pytest.raises(SystemExit, match="PEPPER"):
         check({})
-    check({"PRECOURIER_PEPPER": "x" * 32, "PRECOURIER_DB": "/data/p.db"})
+    check({"PRECOURIER_PEPPER": "x" * 32, "PRECOURIER_DB": "/data/p.db",
+           "PRECOURIER_PUBLIC_URL": "https://x.example",
+           "PRECOURIER_SIGNUP": "closed"})
 
 
 def test_admin_creates_a_merchant_and_backs_it_up(tmp_path, monkeypatch,
@@ -176,6 +178,8 @@ def test_admin_creates_a_merchant_and_backs_it_up(tmp_path, monkeypatch,
     admin(["create-merchant", "shop1", "Shop One"])
     admin(["issue-key", "shop1", "--mode", "live"])
     assert "pk_live_" in capsys.readouterr().out
-    backup(path, str(tmp_path / "copy.db"))
+    admin(["backup", str(tmp_path / "copy.sealed")])
+    assert b"shop1" not in (tmp_path / "copy.sealed").read_bytes()
+    admin(["restore", str(tmp_path / "copy.sealed"), str(tmp_path / "copy.db")])
     copy = sqlite3.connect(str(tmp_path / "copy.db"))
     assert copy.execute("SELECT id FROM merchants").fetchone()[0] == "shop1"

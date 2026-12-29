@@ -7,6 +7,8 @@ services:
     environment:
       # Only Caddy can reach this port, so its X-Forwarded-For is the real caller.
       FORWARDED_ALLOW_IPS: "*"
+      PRECOURIER_PUBLIC_URL: https://${DOMAIN:?set DOMAIN in .env}
+      PRECOURIER_BACKUP_DIR: /data/backups
     volumes: [data:/data]
   caddy:
     image: caddy:2

@@ -22,6 +22,10 @@ The current domain is appropriate for an India-first prototype: INR economics in
 - WhatsApp requires provider/business/template/consent/delivery/opt-out handling. SMS requires current telecom/DLT provider validation. Telegram requires an opted-in bot conversation and is not equivalent to phone outreach.
 - Razorpay must remain merchant-owned. PreCourier creates and reconciles payment intents/links only after signed provider callbacks. It must not operate a wallet, PPI, pooled balance, or settlement system.
 
+## Status (2026-12-29)
+
+Consent, opt-out, retention, export and erasure are built. WhatsApp templates and DLT registration are the merchant's to obtain. The Bengali, Marathi, Telugu, Tamil, Kannada and Hindi text in `precourier/web/buyer.js` needs a native speaker's review before use.
+
 ## Data requirements before production
 
 Add country, currency, line items/SKUs, tax lines, shipping/COD charges, discount semantics, total payable, warehouse, merchant order version, store source, shipment/AWB/provider references, preferred language, alternate contact, delivery instructions, and original/transliterated address fields.

@@ -1,3 +1,5 @@
 fastapi>=0.110
+cryptography>=42
+segno>=1.6
 pydantic>=2.5
 uvicorn>=0.29

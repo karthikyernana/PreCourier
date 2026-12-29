@@ -161,6 +161,14 @@ class MessageRepo:
             direction="inbound", body=body, template_id="",
             provider_ref=provider_ref, status="received", message_id=message_id)
 
+    def record_reply(self, order_id: str, buyer_id: str, *, body: str,
+                     provider_ref: str) -> None:
+        """A person at the shop answering, not an automated action."""
+        self._record(order_id, buyer_id, action_id=None,
+                     channel=Channel.WHATSAPP, direction="outbound", body=body,
+                     template_id="", provider_ref=provider_ref, status="sent",
+                     message_id=self._t.runtime.new_id("message"))
+
     def for_order(self, order_id: str) -> List[Dict[str, Any]]:
         return [dict(row) for row in self._db.all(
             "SELECT id, order_id, buyer_id, action_id, channel, direction, "
@@ -725,6 +733,39 @@ class OrderRepo:
             self._t.scope(p=pincode))
         n = int(row["n"])
         return int(row["rtos"]) * 1_000_000 // n if n >= minimum else 0
+
+    def conversations(self, *, limit: int = 50) -> List[Dict[str, Any]]:
+        """The latest message of each recent conversation."""
+        return [dict(r) for r in self._db.all(
+            "SELECT m.order_id, m.direction, m.channel, m.body, m.created_at, "
+            "o.state, o.external_id FROM messages m JOIN orders o "
+            "ON o.id = m.order_id WHERE m.merchant_id = :merchant_id "
+            "AND m.rowid = (SELECT MAX(x.rowid) FROM messages x "
+            "WHERE x.merchant_id = :merchant_id AND x.order_id = m.order_id) "
+            "ORDER BY m.rowid DESC LIMIT :lim", self._t.scope(lim=limit))]
+
+    def was_held(self, order_id: str) -> bool:
+        return self._db.exists(
+            "SELECT 1 FROM audit_log WHERE merchant_id = :merchant_id "
+            "AND order_id = :o AND kind = 'order.held'",
+            self._t.scope(o=order_id))
+
+    def calibration_sample(self, version: str, *,
+                           limit: int = 500) -> List[Tuple[int, int]]:
+        """`(predicted ppm, returned)` for the model's latest known outcomes.
+
+        Orders we acted on are left out, for the reason in `training_examples`.
+        """
+        return [(int(r["p"]), int(r["y"])) for r in self._db.all(
+            "SELECT s.p_rto_ppm AS p, (o.kind = 'rto') AS y FROM risk_scores s "
+            "JOIN outcomes o ON o.order_id = s.order_id "
+            "AND o.merchant_id = s.merchant_id "
+            "WHERE s.merchant_id = :merchant_id AND s.model_version = :v "
+            "AND o.kind IN ('delivered', 'rto') "
+            "AND NOT EXISTS (SELECT 1 FROM actions a WHERE a.order_id = s.order_id "
+            "  AND a.merchant_id = s.merchant_id AND a.status = 'succeeded') "
+            "ORDER BY o.created_at DESC LIMIT :lim",
+            self._t.scope(v=version, lim=limit))]
 
     def costliest_returns(self, *, limit: int = 10) -> List[Dict[str, Any]]:
         """Returned orders by rupees lost, with what was decided about each."""
@@ -1836,6 +1877,18 @@ class PaymentRepo:
             self._t.scope(o=order_id))
         return dict(row) if row is not None else None
 
+    def set_payment_id(self, link_id: str, payment_id: str) -> None:
+        self._db.execute(
+            "UPDATE payment_links SET payment_id = :p "
+            "WHERE merchant_id = :merchant_id AND id = :id",
+            self._t.scope(id=link_id, p=payment_id))
+
+    def mark_refunded(self, link_id: str) -> None:
+        self._db.execute(
+            "UPDATE payment_links SET refunded_at = :at "
+            "WHERE merchant_id = :merchant_id AND id = :id",
+            self._t.scope(id=link_id, at=self._t.runtime.stamp()))
+
     def mark_paid(self, link_id: str) -> None:
         self._db.execute(
             "UPDATE payment_links SET paid_at = :at "
@@ -1846,7 +1899,8 @@ class PaymentRepo:
 class WebhookRepo:
     """Merchant endpoints and the delivery log, which is also the retry queue."""
 
-    MAX_ATTEMPTS = 5
+    #: With the back-off below, about four hours of trying.
+    MAX_ATTEMPTS = 8
 
     def __init__(self, tenant: Tenant) -> None:
         self._t = tenant
@@ -1905,23 +1959,33 @@ class WebhookRepo:
             "FROM webhook_deliveries d JOIN webhook_endpoints e "
             "ON e.id = d.endpoint_id WHERE d.merchant_id = :merchant_id "
             "AND d.delivered_at IS NULL AND d.attempts < :max AND e.active = 1 "
+            "AND d.available_at <= :now "
             "ORDER BY d.created_at, d.id LIMIT :lim",
-            self._t.scope(max=self.MAX_ATTEMPTS, lim=limit))]
+            self._t.scope(max=self.MAX_ATTEMPTS, lim=limit,
+                          now=self._t.runtime.stamp()))]
 
     def record(self, delivery_id: str, status_code: Optional[int],
                error: str = "") -> None:
         ok = status_code is not None and 200 <= status_code < 300
+        tried = int(self._db.scalar(
+            "SELECT attempts FROM webhook_deliveries "
+            "WHERE merchant_id = :merchant_id AND id = :id",
+            self._t.scope(id=delivery_id), default=0))
         self._db.execute(
             "UPDATE webhook_deliveries SET attempts = attempts + 1, "
+            "available_at = :next, "
             "status_code = :s, error = :e, delivered_at = :at "
             "WHERE merchant_id = :merchant_id AND id = :id",
             self._t.scope(id=delivery_id, s=status_code, e=error[:300],
+                          next=self._t.runtime.clock.plus_minutes(2 ** tried),
                           at=self._t.runtime.stamp() if ok else None))
 
     def replay(self, delivery_id: str) -> bool:
         return self._db.execute(
-            "UPDATE webhook_deliveries SET attempts = 0, delivered_at = NULL "
-            "WHERE merchant_id = :merchant_id AND id = :id",
+            "UPDATE webhook_deliveries SET attempts = 0, delivered_at = NULL, "
+            "available_at = '' "
+            "WHERE merchant_id = :merchant_id AND id = :id "
+            "AND payload_json <> '{}'",
             self._t.scope(id=delivery_id)).rowcount > 0
 
     def log(self, *, limit: int = 100) -> List[Dict[str, Any]]:

@@ -1,10 +1,10 @@
 # Current State
 
-**Inspection date:** 2026-09-02
+**Updated:** 2026-12-29
 
 ## Repository reality
 
-The repository is an uncommitted Python backend foundation. The deleted `/landing-page` or `/landing` frontend is not present, and the old `.agents` reports claiming a 91-test React application cannot be independently verified. Those reports are preserved as historical product input in the PRD appendix, not as implementation evidence.
+A Python service with its own website. The deleted `/landing-page` or `/landing` frontend is not present, and the old `.agents` reports claiming a 91-test React application cannot be independently verified. Those reports are preserved as historical product input in the PRD appendix, not as implementation evidence.
 
 ## Implemented
 
@@ -17,16 +17,26 @@ The repository is an uncommitted Python backend foundation. The deleted `/landin
 - Hash-chained audit events: `precourier/audit.py`.
 - Indian phone and PIN/geography helpers: `precourier/pii.py`, `precourier/geo.py`.
 - Isolated synthetic world and truth database: `precourier/worldgen/`.
-- Current test suite: 271 passing tests.
-- Added December 2026: trained and calibrated risk models (logistic and boosted trees) with a registry, promotion gate and rollback; effectiveness learning from outcomes; signed webhooks with retry and replay; LLM or rule address extraction; buyer consent and opt-out API; demo shop, simulated carrier and Telegram demo channel.
-- Also added: console pages for money, costliest returns, policy, CSV projection and model health; English plus Hindi demo messages and Hindi yes/cancel replies.
-- Deployment: Docker image, startup safety checks, rate and size limits, admin CLI, online backup, owner/ops/viewer key roles. Channels: WhatsApp Cloud API templates and replies; Shopify and WooCommerce order webhooks. Never run against the real services.
-- Ported from pull request 2: Razorpay payment links (off without keys, never run against real Razorpay) and a control group with an incrementality report (off by default, no significance test).
-- Not built: SMS, part payment, store write-back, live carriers, buyer-data deletion and retention, SSO, alerting, drift monitoring, per-buyer language preference or regional languages beyond Hindi. Hindi text has not been reviewed by a native speaker. No model has been trained on real orders.
+- Learning: trained and calibrated risk models with a registry, promotion gate, rollback, daily drift check and automatic retraining (`ml.py`, `jobs.py`).
+- Accounts: sign-up, email confirmation, password reset, Google sign-in, two-step login, teams with owner/ops/viewer roles, several stores per person (`accounts.py`).
+- Connections per merchant, encrypted: WhatsApp, MSG91 SMS, Razorpay, Shopify (sign-in or token), WooCommerce, courier tracking (`connections.py`, `vault.py`).
+- Store write-back: hold, release, corrected address, mark paid, cancel (`storesync.py`).
+- The buyer's page at `/b/...` in English, Hindi, Bengali, Marathi, Telugu, Tamil and Kannada.
+- Razorpay payment links and full refunds. WhatsApp replies typed by a person, within 24 hours.
+- Privacy: export, erasure, retention, Shopify's privacy webhooks.
+- Billing through Razorpay subscriptions, off unless configured. An unpaid store falls back to shadow mode.
+- Operations: encrypted daily backups with rotation and restore, integrity checks, alerts, `/metrics`, a pause for failing providers, one lock per merchant.
+- Website: landing, account, legal (draft) and console pages in `precourier/web/`.
+- Current test suite: 301 passing tests. Local load check: about 118 orders a second, 95% under 100 ms.
 
-## Partial or absent
+## Not built, or not proven
 
-The default decision path now uses the deterministic `RuleDecider`; it persists first-pass feature/risk/diagnosis artifacts, applies the integer economic gate, and has no outbound provider by default. The simulated address-repair channel is explicit test/verification infrastructure only. A durable `action_outbox` records provider intent, attempts, retries, and provider references before any adapter call. Provider contracts and HMAC webhook primitives are defined, but no vendor is enabled. A read-only operator console at `/console` visualizes authenticated recent orders in every state plus reasoning, gate, message, outcome, and audit data. Merchant configuration and API-key lifecycle are available through tenant-scoped control-plane endpoints. `tools/provision_local.py` is developer setup only and does not enable the simulator. A zero-dependency synthetic backtest, sensitivity grid, ten-seed aggregation, live ROI/audit reports, historical CSV projection, and deterministic address verification are present. Carrier/store/payment adapters, production messaging, storefront checkout, webhook delivery, bandit learning, model registry, LLM composition, and payment conversion remain absent or partial.
+- **No provider has been run against its real service.** They are tested with stand-ins.
+- No model has been trained on real orders.
+- PostgreSQL and more than one server. SAML single sign-on. Part payment.
+- Booking couriers and live serviceability checks; only tracking updates come in.
+- Uplift models, which need outcomes from a control group first.
+- Regional-language text has not been checked by native speakers, and the legal pages have not been checked by a lawyer.
 
 ## Current API
 
@@ -45,16 +55,4 @@ The default decision path now uses the deterministic `RuleDecider`; it persists 
 - `GET /v1/reports/roi`
 - `GET /v1/audit`
 - `GET /v1/health` (plus `/health`)
-
-The report endpoints now use synthetic provenance for backtests and persisted merchant provenance for live ROI. Historical CSV onboarding, a real carrier/channel, and a full merchant UI are still implementation targets.
-
-## Known foundation risks
-
-- External actor calls are coupled to the transaction boundary.
-- Incentive and discount accounting are incomplete.
-- Terminal/negative hold validation needs hardening.
-- Some order commercial fields are omitted from immutability checks.
-- Audit export does not yet provide a complete PII policy.
-- Outcome retries, correction identity, and cross-tenant foreign-key ownership need explicit enforcement.
-
-These are tracked in `docs/ROADMAP.md` and must not be hidden by new feature work.
+- Accounts, team, connections, privacy, billing and store webhooks: see `/docs`.

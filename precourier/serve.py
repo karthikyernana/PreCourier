@@ -18,6 +18,12 @@ def check(env: Mapping[str, str]) -> None:
     if not os.path.isabs(env.get("PRECOURIER_DB", "")):
         problems.append("PRECOURIER_DB must be an absolute path on a disk "
                         "that survives restarts")
+    if not env.get("PRECOURIER_PUBLIC_URL", "").startswith("https://"):
+        problems.append("PRECOURIER_PUBLIC_URL must be this site's https address")
+    if env.get("SMTP_HOST", "") == "" \
+            and env.get("PRECOURIER_SIGNUP", "open") == "open":
+        problems.append("open sign-up needs SMTP_HOST, to confirm addresses; "
+                        "or set PRECOURIER_SIGNUP=closed")
     if env.get("PRECOURIER_ALLOW_LOCAL_WEBHOOKS") == "1":
         problems.append("PRECOURIER_ALLOW_LOCAL_WEBHOOKS must not be set")
     if problems:

@@ -12,6 +12,7 @@ order.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import secrets
 from typing import Any, Dict, List, Optional
@@ -28,7 +29,7 @@ from ..money import format_paise, to_bps, to_paise
 from ..pii import normalise_phone
 from ..runtime import format_ts, parse_ts
 from ..verify import merge_address, verify_address_patch
-from .. import delivery, ml
+from .. import delivery
 from ..webhooks import verify_payload
 from ..extract import extract_address
 from ..reporting import incrementality, roi_report
@@ -40,6 +41,8 @@ from ..store.repo import (ActionRepo, BuyerRepo, Conflict, DecisionRepo,
 from ..tenancy import (ApiKeyRecord, Tenant, issue_api_key, list_api_keys,
                        save_config, revoke_api_key, load_tenant, ROLES)
 from . import schemas
+from .. import jobs
+from ..whatsapp import recipient as whatsapp_number
 from .deps import (HTTP_422, Idempotent, get_tenant, idempotency_key,
                    state_of)
 
@@ -72,6 +75,7 @@ def _config_out(tenant: Tenant) -> Dict[str, Any]:
         tz_offset_minutes=config.tz_offset_minutes,
         origin_pincode=config.origin_pincode,
         holdout_rate_percent=config.holdout_rate_percent,
+        retention_days=config.retention_days,
         prepaid_enabled=config.prepaid_enabled).model_dump()
 
 
@@ -107,7 +111,7 @@ def _updated_config(tenant: Tenant, payload: schemas.ConfigUpdateIn) -> Merchant
         "decision_latency_budget_ms", "quiet_hours_start", "quiet_hours_end",
         "tz_offset_minutes", "max_paid_actions_per_order",
         "max_messages_per_buyer_24h", "origin_pincode",
-        "holdout_rate_percent", "prepaid_enabled")
+        "holdout_rate_percent", "prepaid_enabled", "retention_days")
     for name in direct:
         value = getattr(payload, name)
         if value is not None:
@@ -160,13 +164,21 @@ def _decision_out(d: states.Disposition) -> Dict[str, Any]:
 
 
 def _verified_address(tenant: Tenant, order: Any,
-                      payload: schemas.AddressIn) -> Address:
+                      payload: schemas.AddressIn, *,
+                      typed_in_full: bool = False) -> Address:
     """The patched address, or a 422 after recording why it was refused."""
     patch = _address(payload)
-    merged = merge_address(order.address, patch)
+    if typed_in_full:
+        # Replaces the old street rather than adding to it.
+        merged = dataclasses.replace(
+            patch, city=patch.city or order.address.city,
+            state=patch.state or order.address.state)
+    else:
+        merged = merge_address(order.address, patch)
     # A patch with a new PIN must still agree with the city it ends up with.
     verification = verify_address_patch(order.address, merged,
-                                        reference=REFERENCE)
+                                        reference=REFERENCE,
+                                        typed_in_full=typed_in_full)
     if not verification.accepted:
         tenant.audit.append(
             tenant.merchant_id, "address.patch_rejected",
@@ -220,7 +232,7 @@ def create_order(request: Request, payload: schemas.OrderIn,
     app_state = state_of(request)
     mode = _enum(Mode, payload.mode, "mode") if payload.mode else None
 
-    with app_state.lock:
+    with app_state.lock_for(tenant):
         with Idempotent(tenant, "POST /v1/orders", key,
                         payload.model_dump(mode="json")) as slot:
             if slot.replayed:
@@ -238,7 +250,8 @@ def create_order(request: Request, payload: schemas.OrderIn,
                     placed_at=payload.placed_at,
                     payment_method=payload.payment_method,
                     item_count=payload.item_count, category=payload.category,
-                    discount_bps=payload.discount_bps, mode=mode,
+                    discount_bps=payload.discount_bps,
+                    mode=app_state.order_mode(tenant, mode),
                     consent=consent)
             except Conflict as exc:
                 # A duplicate `external_id`. Not fail-open territory: the order
@@ -262,7 +275,7 @@ def get_order(request: Request, order_id: str,
     and a single current address cannot answer it.
     """
     app_state = state_of(request)
-    with app_state.lock:
+    with app_state.lock_for(tenant):
         orders = OrderRepo(tenant)
         try:
             order = orders.get(order_id)
@@ -331,7 +344,7 @@ def resolve_order(request: Request, order_id: str,
                   ) -> Dict[str, Any]:
     app_state = state_of(request)
     resolution = _enum(states.Resolution, payload.resolution, "resolution")
-    with app_state.lock:
+    with app_state.lock_for(tenant):
         with Idempotent(tenant, "POST /v1/orders/resolve", key,
                         {"order_id": order_id,
                          **payload.model_dump(mode="json")}) as slot:
@@ -365,6 +378,13 @@ def inbound_message(request: Request, order_id: str,
                     key: Optional[str] = Depends(idempotency_key)
                     ) -> Dict[str, Any]:
     """Persist a buyer reply before applying its verified structured proposal."""
+    return apply_reply(request, order_id, payload, tenant, key)
+
+
+def apply_reply(request: Request, order_id: str,
+                payload: schemas.InboundMessageIn, tenant: Tenant,
+                key: Optional[str], *,
+                typed_in_full: bool = False) -> Dict[str, Any]:
     app_state = state_of(request)
     channel = _enum(Channel, payload.channel, "channel")
     # Extraction may call a model, so it happens before the lock is taken.
@@ -373,7 +393,7 @@ def inbound_message(request: Request, order_id: str,
         found = extract_address(payload.body)
         if found:
             proposed = schemas.AddressIn(**found)
-    with app_state.lock:
+    with app_state.lock_for(tenant):
         with Idempotent(tenant, "POST /v1/orders/messages/inbound", key,
                         {"order_id": order_id,
                          **payload.model_dump(mode="json")}) as slot:
@@ -403,7 +423,8 @@ def inbound_message(request: Request, order_id: str,
                 if intent == "cancel":
                     resolution = states.Resolution.CANCELLED_BY_BUYER
                 elif patch is not None:
-                    address = _verified_address(tenant, order, patch)
+                    address = _verified_address(
+                        tenant, order, patch, typed_in_full=typed_in_full)
                     resolution = states.Resolution.ADDRESS_CORRECTED
                 elif intent == "confirm":
                     latest = DecisionRepo(tenant).latest(order.id)
@@ -443,7 +464,7 @@ def inbound_message(request: Request, order_id: str,
 def list_messages(request: Request, order_id: str,
                   tenant: Tenant = Depends(get_tenant)) -> Any:
     app_state = state_of(request)
-    with app_state.lock:
+    with app_state.lock_for(tenant):
         try:
             OrderRepo(tenant).get(order_id)
         except NotFound:
@@ -463,7 +484,7 @@ def release_order(request: Request, order_id: str, payload: schemas.ReleaseIn,
     without preventing one.
     """
     app_state = state_of(request)
-    with app_state.lock:
+    with app_state.lock_for(tenant):
         try:
             disposition = app_state.service(tenant).release(
                 order_id, reason=payload.reason, actor="merchant")
@@ -477,7 +498,7 @@ def release_order(request: Request, order_id: str, payload: schemas.ReleaseIn,
 def cancel_order(request: Request, order_id: str, payload: schemas.ReleaseIn,
                  tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
     app_state = state_of(request)
-    with app_state.lock:
+    with app_state.lock_for(tenant):
         try:
             disposition = app_state.service(tenant).cancel(
                 order_id, reason=payload.reason, actor="merchant")
@@ -508,7 +529,7 @@ def create_outcome(request: Request, payload: schemas.OutcomeIn,
     """
     app_state = state_of(request)
     kind = _enum(OutcomeKind, payload.kind, "kind")
-    with app_state.lock:
+    with app_state.lock_for(tenant):
         with Idempotent(tenant, "POST /v1/outcomes", key,
                         payload.model_dump(mode="json")) as slot:
             if slot.replayed:
@@ -564,7 +585,7 @@ def sweep_holds(request: Request,
     hard to believe.
     """
     app_state = state_of(request)
-    with app_state.lock:
+    with app_state.lock_for(tenant):
         released = app_state.service(tenant).sweep()
     return {"released": len(released),
             "orders": [_decision_out(d) for d in released]}
@@ -574,7 +595,7 @@ def sweep_holds(request: Request,
 def list_open_orders(request: Request,
                      tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
     app_state = state_of(request)
-    with app_state.lock:
+    with app_state.lock_for(tenant):
         orders = OrderRepo(tenant)
         held = orders.expired_holds(tenant.runtime.stamp(), limit=50)
         counts = orders.count_by_state()
@@ -582,7 +603,8 @@ def list_open_orders(request: Request,
         recent = orders.recent(limit=100)
     return {
         "by_state": counts,
-        "orders": [{"order_id": o.id, "state": o.state.value,
+        "orders": [{"order_id": o.id, "external_id": o.external_id,
+                    "state": o.state.value,
                     "held_until": o.held_until, "value_paise": o.value_paise,
                     "mode": o.mode.value} for o in recent],
         "awaiting": [{"order_id": o.id, "state": o.state.value,
@@ -619,7 +641,7 @@ def run_backtest(request: Request, payload: Optional[schemas.HistoricalBacktestI
             summary="Where it was wrong: the costliest returned orders")
 def mistakes(request: Request,
              tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         return {"orders": OrderRepo(tenant).costliest_returns()}
 
 
@@ -627,7 +649,7 @@ def mistakes(request: Request,
             summary="Acted-on orders against the control group")
 def read_incrementality(request: Request,
                         tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         return incrementality(tenant)
 
 
@@ -642,14 +664,14 @@ def get_roi_report(request: Request, tenant: Tenant = Depends(get_tenant),
             since = format_ts(parse_ts(since))
         except (ValueError, OverflowError):
             raise HTTPException(HTTP_422, "since must be an ISO-8601 timestamp")
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         return roi_report(tenant, arm=arm, since=since)
 
 
 @router.get("/audit", summary="Export the tenant audit chain")
 def export_audit(request: Request, tenant: Tenant = Depends(get_tenant)
                  ) -> Dict[str, Any]:
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         verification = tenant.audit.verify(tenant.merchant_id)
         exported = tenant.audit.export(tenant.merchant_id)
     exported["verification"] = {
@@ -665,7 +687,7 @@ def export_audit(request: Request, tenant: Tenant = Depends(get_tenant)
             summary="Read merchant decision and economic configuration")
 def get_config(request: Request,
                tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         return _config_out(tenant)
 
 
@@ -673,7 +695,7 @@ def get_config(request: Request,
               summary="Update merchant decision and economic configuration")
 def update_config(request: Request, payload: schemas.ConfigUpdateIn,
                   tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         try:
             updated = save_config(tenant, _updated_config(tenant, payload))
         except (ValueError, TypeError, OverflowError) as exc:
@@ -685,7 +707,7 @@ def update_config(request: Request, payload: schemas.ConfigUpdateIn,
             summary="List merchant API-key metadata")
 def get_api_keys(request: Request,
                  tenant: Tenant = Depends(get_tenant)) -> List[Dict[str, Any]]:
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         return [_key_out(record) for record in list_api_keys(tenant)]
 
 
@@ -700,7 +722,7 @@ def create_api_key(request: Request, payload: schemas.ApiKeyCreateIn,
     if payload.mode == "live" and not tenant.is_live:
         raise HTTPException(status.HTTP_403_FORBIDDEN,
                             "a test key cannot issue a live key")
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         plaintext, record = issue_api_key(tenant, mode=payload.mode,
                                           role=payload.role,
                                           label=payload.label)
@@ -711,7 +733,7 @@ def create_api_key(request: Request, payload: schemas.ApiKeyCreateIn,
              summary="Revoke a merchant API key")
 def delete_api_key(request: Request, api_key_id: str,
                    tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         active = {r.id: r for r in list_api_keys(tenant) if r.active}
         target = active.get(api_key_id)
         if target is None:
@@ -734,7 +756,7 @@ def set_buyer_consent(request: Request, payload: schemas.ConsentIn,
                       tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
     channel = (_enum(Channel, payload.channel, "channel")
                if payload.channel is not None else None)
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         buyers = BuyerRepo(tenant)
         # Upsert, so an opt-out arriving before the first order still sticks.
         if not normalise_phone(payload.phone).digits:
@@ -757,11 +779,12 @@ def set_buyer_consent(request: Request, payload: schemas.ConsentIn,
 @router.get("/models", summary="Model registry, calibration and active version")
 def list_models(request: Request,
                 tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         repo = ModelRepo(tenant)
         return {"models": repo.all(),
                 "labels_available": len(repo.training_examples()),
                 "labels_required": tenant.config.min_labels_to_train,
+                "drift": jobs.drift(tenant),
                 "fallback": "rule-v1" if repo.active() is None else None}
 
 
@@ -769,28 +792,18 @@ def list_models(request: Request,
              summary="Train on this merchant's outcomes; promote if calibrated")
 def train_model(request: Request,
                 tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    with state_of(request).lock:
-        examples = ModelRepo(tenant).training_examples()
-    if len(examples) < tenant.config.min_labels_to_train:
-        raise HTTPException(status.HTTP_409_CONFLICT,
-                            "%d labelled orders, %d required"
-                            % (len(examples), tenant.config.min_labels_to_train))
     try:
-        result = ml.train(examples,
-                          max_ece_ppm=tenant.config.max_ece_to_promote_ppm)
+        return jobs.train(tenant, state_of(request).lock_for(tenant))
+    except LookupError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc))
     except ValueError as exc:
         raise HTTPException(HTTP_422, str(exc))
-    promote = result["promotable"] and result["winner"] != "rule"
-    with state_of(request).lock:
-        version = ModelRepo(tenant).register(result, promote=promote)
-    return {"version": version, "winner": result["winner"],
-            "promoted": promote, "metrics": result["metrics"]}
 
 
 @router.post("/models/rollback", summary="Return to the rule score")
 def rollback_model(request: Request,
                    tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         ModelRepo(tenant).retire()
     return {"active": "rule-v1"}
 
@@ -807,7 +820,7 @@ def add_webhook(request: Request, payload: schemas.WebhookIn,
     except ValueError as exc:
         raise HTTPException(HTTP_422, str(exc))
     secret = "whsec_" + secrets.token_hex(24)
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         endpoint_id = WebhookRepo(tenant).add(url, secret)
     return {"id": endpoint_id, "url": url, "secret": secret}
 
@@ -815,7 +828,7 @@ def add_webhook(request: Request, payload: schemas.WebhookIn,
 @router.get("/webhooks", summary="Endpoints and recent deliveries")
 def list_webhooks(request: Request,
                   tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         repo = WebhookRepo(tenant)
         return {"endpoints": [{"id": e["id"], "url": e["url"]}
                               for e in repo.endpoints()],
@@ -825,7 +838,7 @@ def list_webhooks(request: Request,
 @router.delete("/webhooks/{endpoint_id}", summary="Stop delivering to an endpoint")
 def remove_webhook(request: Request, endpoint_id: str,
                    tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         if not WebhookRepo(tenant).remove(endpoint_id):
             raise HTTPException(status.HTTP_404_NOT_FOUND, "no such endpoint")
     return {"removed": True}
@@ -834,14 +847,15 @@ def remove_webhook(request: Request, endpoint_id: str,
 @router.post("/webhooks/deliver", summary="Deliver pending events now")
 def deliver_webhooks(request: Request,
                      tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    return {"delivered": delivery.deliver(tenant, lock=state_of(request).lock)}
+    return {"delivered": delivery.deliver(tenant, lock=state_of(request).lock_for(tenant),
+                                          push=_store_push(request))}
 
 
 @router.post("/webhooks/deliveries/{delivery_id}/replay",
              summary="Queue one delivery again")
 def replay_webhook(request: Request, delivery_id: str,
                    tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    with state_of(request).lock:
+    with state_of(request).lock_for(tenant):
         if not WebhookRepo(tenant).replay(delivery_id):
             raise HTTPException(status.HTTP_404_NOT_FOUND, "no such delivery")
     return {"queued": True}
@@ -858,8 +872,8 @@ async def razorpay_webhook(request: Request,
     """No API key: Razorpay signs the body. No time window: it retries for a day,
     and applying the same payment twice does nothing."""
     app_state = state_of(request)
-    provider = app_state.payments
-    if provider is None or merchant_id != provider.merchant_id:
+    provider = app_state.payments_for(merchant_id)
+    if provider is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no payment account")
     body = await request.body()
     signature = request.headers.get("x-razorpay-signature", "")
@@ -872,12 +886,95 @@ async def razorpay_webhook(request: Request,
             return {"result": "ignored"}
         link = event["payload"]["payment_link"]["entity"]
         link_id, amount = str(link["id"]), int(link["amount_paid"])
-    except (ValueError, KeyError, TypeError):
+        payment = event["payload"].get("payment") or {}
+        payment_id = str((payment.get("entity") or {}).get("id") or "")
+    except (ValueError, KeyError, TypeError, AttributeError):
         raise HTTPException(HTTP_422, "not a payment link event")
 
     def apply() -> str:
-        with app_state.lock:
+        with app_state.lock_for(merchant_id):
             tenant = load_tenant(app_state.db, app_state.runtime, merchant_id)
-            return app_state.service(tenant).record_payment(link_id, amount)
+            result = app_state.service(tenant).record_payment(link_id, amount)
+            if payment_id:
+                PaymentRepo(tenant).set_payment_id(link_id, payment_id)
+            return result
 
     return {"result": await run_in_threadpool(apply)}
+
+
+@router.post("/orders/{order_id}/refund", summary="Refund an online payment in full")
+def refund_order(request: Request, order_id: str,
+                 tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    app_state = state_of(request)
+    provider = app_state.payments_for(tenant.merchant_id)
+    if provider is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "no payment account")
+    with app_state.lock_for(tenant):
+        payments = PaymentRepo(tenant)
+        link = payments.for_order(order_id)
+        if link is None or not link["paid_at"]:
+            raise HTTPException(status.HTTP_409_CONFLICT,
+                                "this order has no online payment")
+        if link["refunded_at"]:
+            return {"refunded": True, "amount_paise": link["amount_paise"]}
+        try:
+            payment_id = link["payment_id"] or provider.payment_for(link["id"])
+            if not payment_id:
+                raise ValueError("no captured payment")
+            refund_id = provider.refund(payment_id, order_id)
+        except Exception as exc:                  # noqa: BLE001
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY,
+                                "Razorpay did not accept the refund (%s)"
+                                % type(exc).__name__)
+        with tenant.db.tx():
+            payments.mark_refunded(link["id"])
+            tenant.audit.append(
+                tenant.merchant_id, "payment.refunded",
+                {"order_id": order_id, "amount_paise": link["amount_paise"],
+                 "refund_id": refund_id}, order_id=order_id, actor="merchant")
+    return {"refunded": True, "amount_paise": link["amount_paise"]}
+
+
+@router.get("/conversations", summary="Recent buyer conversations, newest first")
+def conversations(request: Request,
+                  tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock_for(tenant):
+        return {"conversations": OrderRepo(tenant).conversations()}
+
+
+@router.post("/orders/{order_id}/messages",
+             summary="Answer a buyer on WhatsApp, within 24 hours of their message")
+def reply_to_buyer(request: Request, order_id: str, payload: schemas.ReplyIn,
+                   tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    app_state = state_of(request)
+    provider = app_state.whatsapp_for(tenant.merchant_id)
+    if provider is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "WhatsApp is not connected")
+    with app_state.lock_for(tenant):
+        try:
+            order = OrderRepo(tenant).get(order_id)
+        except NotFound:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such order")
+        buyer = BuyerRepo(tenant).get(order.buyer_id)
+        since = tenant.runtime.clock.plus_hours(-24)
+        wrote = any(m["direction"] == "inbound" and m["channel"] == "whatsapp"
+                    and m["created_at"] > since
+                    for m in MessageRepo(tenant).for_order(order_id))
+        if buyer.never_contact or not wrote or not buyer.phone:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "WhatsApp only allows a reply within 24 hours of the buyer's "
+                "last message, and never after an opt-out")
+        try:
+            ref = provider.send_text(whatsapp_number(buyer.phone), payload.body)
+        except Exception:                         # noqa: BLE001
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY,
+                                "WhatsApp did not accept the message")
+        MessageRepo(tenant).record_reply(order.id, buyer.id, body=payload.body,
+                                         provider_ref=ref)
+    return {"sent": True}
+
+
+def _store_push(request: Request) -> Any:
+    found = state_of(request).connections
+    return found.push if found is not None else None

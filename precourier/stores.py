@@ -40,6 +40,8 @@ class StoreOrder:
     address: Address
     placed_at: str
     item_count: int
+    #: The number the shopkeeper and the courier use, such as #1001.
+    number: str = ""
 
 
 def _address(data: Mapping[str, Any], line1: str, line2: str, state: str,
@@ -65,7 +67,8 @@ def parse(platform: str, order: Mapping[str, Any]) -> Optional[StoreOrder]:
             phone=str(ship.get("phone") or order.get("phone") or ""),
             email=str(order.get("email") or ""),
             address=_address(ship, "address1", "address2", "province", "zip"),
-            placed_at=str(order.get("created_at") or ""), item_count=items)
+            placed_at=str(order.get("created_at") or ""), item_count=items,
+            number=str(order.get("name") or ""))
     if str(order.get("payment_method", "")).lower() != "cod":
         return None
     ship = order.get("shipping") or {}
@@ -80,7 +83,8 @@ def parse(platform: str, order: Mapping[str, Any]) -> Optional[StoreOrder]:
         email=str(billing.get("email") or ""),
         address=_address(ship, "address_1", "address_2", "state", "postcode"),
         # WooCommerce's GMT field carries no zone suffix.
-        placed_at=placed + "Z" if placed else "", item_count=items)
+        placed_at=placed + "Z" if placed else "", item_count=items,
+        number=str(order.get("number") or ""))
 
 
 def from_env() -> Dict[str, Store]:

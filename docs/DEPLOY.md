@@ -2,9 +2,10 @@
 
 ## What you need
 
-- A Linux server with Docker, a persistent disk, and a public domain pointing at it.
+- A Linux server with Docker, a persistent disk, and a domain pointing at it.
 - One instance only. PreCourier uses SQLite, so it does not run on serverless
   hosting and must not be scaled to several copies.
+- An SMTP account, if people should sign up themselves or get email.
 
 ## First start
 
@@ -12,67 +13,80 @@
 cp .env.example .env
 ```
 
-Fill in `DOMAIN` and `PRECOURIER_PEPPER`. Leave the integrations blank for now.
+Fill in `DOMAIN`, `PRECOURIER_PEPPER` and `PRECOURIER_ENCRYPTION_KEY`. Everything
+else can wait. The server refuses to start with unsafe settings and says why.
 
 ```bash
 docker compose up -d --build
 ```
 
-```bash
-docker compose exec app python -m precourier.admin create-merchant shop1 "Shop name"
-```
+Create the first account. It asks for a password.
 
 ```bash
-docker compose exec app python -m precourier.admin issue-key shop1 --mode live
+docker compose exec app python -m precourier.admin create-user you@example.com "Shop name"
 ```
 
-The merchant starts in **shadow** mode: it records decisions and contacts nobody.
-Open `https://<domain>/console`, enter the key, and set the real costs and margin
-on the Policy page.
+Sign in at `https://<domain>/login`. A new store starts in **shadow** mode: it
+records decisions and contacts nobody.
 
-## Connect a store
+## Set up a store
 
-- **Shopify:** add an "Order creation" webhook (JSON) to
-  `https://<domain>/v1/stores/shopify/shop1`, and put its signing secret in
-  `SHOPIFY_WEBHOOK_SECRET`.
-- **WooCommerce:** add an "Order created" webhook to
-  `https://<domain>/v1/stores/woocommerce/shop1` with a secret of your choosing,
-  and set the same value in `WOOCOMMERCE_WEBHOOK_SECRET`.
+1. **Decision rules:** enter the real margin and shipping costs. The starting
+   values are examples.
+2. **Connections:** connect the store, a message channel, and courier tracking.
+   Each entry shows the webhook address to paste into that service. Credentials
+   are encrypted, and the page never shows them again.
+3. Run in shadow mode for at least two weeks. Then try `advisory`, which messages
+   buyers without holding parcels, and only then `gateway`.
+4. Set a control group percentage, to measure whether it helps.
 
-Only cash-on-delivery orders are processed. PreCourier does not write back to the
-store: register an outbound webhook (`POST /v1/webhooks`) and have your system
-act on `order.released`, `order.cancelled` and `order.repaired`.
+WhatsApp needs a utility template approved by Meta with one variable, the order
+reference. SMS needs a DLT-registered MSG91 template using `##ref##` and
+`##link##`. A payment template takes the reference and the link.
 
-## Connect WhatsApp
+## What runs by itself
 
-1. In Meta Business, set up a Cloud API number and get a utility template
-   approved. Its body takes one variable, the order reference. A payment template
-   takes two: the reference and the link.
-2. Set the `WHATSAPP_*` values. Point the app's webhook at
-   `https://<domain>/v1/channels/whatsapp` and subscribe to `messages`.
-3. Set the merchant's `default_channel` to `whatsapp` (`PATCH /v1/merchant/config`).
+Every minute the server releases expired holds, sends webhooks and store updates,
+and checks for problems. Every day it makes an encrypted backup in `/data/backups`
+(the last 14 stay), checks the database and every audit chain, erases buyers past
+their store's retention period, and retrains risk models that have drifted or have
+a fifth more to learn from.
 
-## Going live
-
-Run shadow mode for at least two weeks and report outcomes (`POST /v1/outcomes`).
-Then move to `advisory`, which messages buyers without holding parcels, and only
-then to `gateway`. Set `holdout_rate_percent` to measure whether it helps.
+Problems go to `PRECOURIER_ALERT_EMAIL` and `PRECOURIER_ALERT_WEBHOOK`, once each,
+and again after six hours if they stay. Also watch `/health` from outside: a server
+that is down cannot send its own alert.
 
 ## Backups
 
+Copy `/data/backups` to another machine; a backup on the same disk does not survive
+that disk. To make one by hand:
+
 ```bash
-docker compose exec app python -m precourier.admin backup /data/backup-$(date +%F).db
+docker compose exec app python -m precourier.admin backup /data/backups/manual.sealed
 ```
 
-Copy backups off the server; they contain buyer phone numbers and addresses, so
-encrypt them. To restore, stop the app, replace `/data/precourier.db` with a
-backup, delete any `-wal` and `-shm` files beside it, and start it again.
+To restore, decrypt into a new file:
 
-## Not covered
+```bash
+docker compose exec app python -m precourier.admin restore /data/backups/manual.sealed /data/restored.db
+```
 
-- No buyer-data deletion or retention job. India's DPDP rules need one; get
-  legal advice before processing real buyers.
-- No encryption at rest beyond what your disk provides, no SSO, no alerting.
-- A slow WhatsApp or payment call delays other requests for up to 8 seconds.
-  Suitable for a pilot, not for high volume.
-- Shopify public-app distribution needs OAuth and privacy webhooks.
+Then stop the app, move `/data/precourier.db` and any `-wal` and `-shm` files beside
+it out of the way, rename the restored file to `precourier.db`, and start the app.
+
+## If something goes wrong
+
+| Alert | What to do |
+|---|---|
+| released without a decision | Parcels shipped, but unchecked. Read `docker compose logs app`. |
+| could not be delivered | Open "API and webhooks" for the error, fix it, then "Try again". |
+| past their release time | The timer has stopped. Restart the app. |
+| provider failing | WhatsApp, SMS or email is down. Orders are released meanwhile. |
+| integrity | Stop the app and restore the last good backup. |
+
+## Before real buyers
+
+- Get `/privacy` and `/terms` reviewed by a lawyer. They say "Draft" until you set
+  `PRECOURIER_LEGAL_REVIEWED=1`.
+- Have native speakers check the buyer page. Only English was written with review.
+- Test each connection with one real order. None has run against a live service.

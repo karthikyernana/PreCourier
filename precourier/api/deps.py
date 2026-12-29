@@ -22,11 +22,17 @@ from fastapi import Depends, Header, HTTPException, Request, Security, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 
 from .. import states
+from ..accounts import Accounts
 from ..audit import AuditLog
+from ..billing import Billing
+from ..connections import Connections, service_parts
+from ..domain import Mode
+from ..mailer import Mailer
 from ..runtime import Runtime
 from ..store.db import Database
 from ..store.repo import Conflict, IdempotencyRepo
 from ..tenancy import AuthError, Tenant, authenticate
+from ..vault import Vault
 
 #: Returned for every authentication failure, whatever the cause.
 UNAUTHORIZED = "invalid or missing API key"
@@ -39,6 +45,10 @@ HTTP_422 = 422
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 _api_key_scheme = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+#: Set at sign-in; HttpOnly, so page scripts never see it.
+SESSION_COOKIE = "precourier_session"
 
 
 @dataclasses.dataclass
@@ -74,9 +84,56 @@ class AppState:
     stores: Dict[str, Any] = dataclasses.field(default_factory=dict)
     build: str = "precourier-p0"
 
+    connections: Optional[Connections] = None
+    accounts: Optional[Accounts] = None
+    vault: Optional[Vault] = None
+    mailer: Optional[Mailer] = None
+    billing: Optional[Billing] = None
+    #: One lock per merchant: a slow provider delays that merchant's orders only.
+    _locks: Dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    def lock_for(self, tenant: Any) -> Any:
+        merchant_id = getattr(tenant, "merchant_id", tenant)
+        # setdefault is atomic, so two threads always get the same lock.
+        return self._locks.setdefault(merchant_id, threading.RLock())
+
     def service(self, tenant: Tenant, *, arm: str = "live") -> "states.OrderService":
-        return states.OrderService(tenant, decider=self.decider,
-                                   actor=self.actor, arm=arm)
+        decider, actor = service_parts(self.connections, tenant, self.decider,
+                                       self.actor)
+        return states.OrderService(tenant, decider=decider, actor=actor, arm=arm)
+
+    def payments_for(self, merchant_id: str) -> Any:
+        found = (self.connections.payments(merchant_id)
+                 if self.connections is not None else None)
+        if found is None and self.payments is not None \
+                and self.payments.merchant_id == merchant_id:
+            found = self.payments
+        return found
+
+    def whatsapp_for(self, merchant_id: str) -> Any:
+        found = (self.connections.whatsapp(merchant_id)
+                 if self.connections is not None else None)
+        if found is None and self.whatsapp is not None \
+                and self.whatsapp.merchant_id == merchant_id:
+            found = self.whatsapp
+        return found
+
+    def store_for(self, merchant_id: str, platform: str) -> Any:
+        found = (self.connections.shop(merchant_id, platform)
+                 if self.connections is not None else None)
+        if found is None:
+            found = self.stores.get(platform)
+            if found is not None and found.merchant_id != merchant_id:
+                found = None
+        return found
+
+    def order_mode(self, tenant: Tenant,
+                   wanted: Optional[Mode] = None) -> Optional[Mode]:
+        """An unpaid store runs in shadow: nothing is held and nobody messaged."""
+        if self.billing is not None \
+                and not self.billing.status(tenant)["active"]:
+            return Mode.SHADOW
+        return wanted
 
 
 def state_of(request: Request) -> AppState:
@@ -92,7 +149,7 @@ def bearer_token(
             _bearer_scheme),
         x_api_key: Optional[str] = Security(_api_key_scheme),
         authorization: Optional[str] = Header(default=None)) -> str:
-    """Pull the key from `Authorization: Bearer ...` or `X-API-Key`.
+    """The key from `Authorization: Bearer ...` or `X-API-Key`, or "".
 
     Both accepted because order-feed integrations differ and a merchant should not
     have to argue with a header name to get started. The key itself is never
@@ -105,31 +162,52 @@ def bearer_token(
         scheme, _, token = authorization.partition(" ")
         if scheme.lower() == "bearer" and token.strip():
             return token.strip()
-    if x_api_key and x_api_key.strip():
-        return x_api_key.strip()
-    raise HTTPException(status.HTTP_401_UNAUTHORIZED, UNAUTHORIZED,
-                        headers={"WWW-Authenticate": "Bearer"})
+    return (x_api_key or "").strip()
+
+
+def session_token(request: Request) -> str:
+    """The signed-in person's session, or "".
+
+    A browser sends cookies on requests other sites start. It will not send this
+    header for them, so a change without it is refused.
+    """
+    token = request.cookies.get(SESSION_COOKIE, "")
+    if token and request.method not in ("GET", "HEAD") \
+            and request.headers.get("x-precourier-app") != "1":
+        raise HTTPException(status.HTTP_403_FORBIDDEN,
+                            "this request did not come from the app")
+    return token
 
 
 #: Changing these needs an owner: they alter money, secrets or the model.
-_OWNER_ONLY = ("/v1/merchant/", "/v1/webhooks", "/v1/models")
+_OWNER_ONLY = ("/v1/merchant/", "/v1/webhooks", "/v1/models", "/v1/team",
+               "/v1/connections", "/v1/privacy", "/v1/billing")
 
 
 def _permitted(role: str, method: str, path: str) -> bool:
     if role == "owner":
         return True
-    if path.startswith("/v1/merchant/api-keys"):
+    if path.startswith(("/v1/merchant/api-keys", "/v1/team")):
         return False
     if method == "GET":
         return role in ("ops", "viewer")
-    return role == "ops" and not path.startswith(_OWNER_ONLY)
+    return (role == "ops" and not path.startswith(_OWNER_ONLY)
+            and not path.endswith("/refund"))
+
+
+def _identify(request: Request, app_state: AppState, token: str) -> Tenant:
+    # An explicit key wins over a cookie the browser happened to send.
+    if token:
+        return authenticate(app_state.db, app_state.runtime, token)
+    if app_state.accounts is None:
+        raise AuthError("invalid credentials")
+    return app_state.accounts.tenant(session_token(request))
 
 
 def get_tenant(request: Request, token: str = Depends(bearer_token)) -> Tenant:
     app_state = state_of(request)
     try:
-        with app_state.lock:
-            tenant = authenticate(app_state.db, app_state.runtime, token)
+        tenant = _identify(request, app_state, token)
         if not _permitted(tenant.role, request.method, request.url.path):
             raise HTTPException(status.HTTP_403_FORBIDDEN,
                                 "a %s key cannot do this" % tenant.role)

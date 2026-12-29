@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PreCourier: fix cash-on-delivery orders before they ship</title>
+<meta name="description" content="PreCourier checks each cash-on-delivery order before the label is printed, and asks the buyer to fix what would have sent it back.">
+<link rel="stylesheet" href="/static/site.css"><script src="/static/landing.js" defer></script></head><body>
+<div class="hero">
+  <div class="wrap top"><a class="brand" href="/">PreCourier</a>
+    <nav><a href="#how">How it works</a><a href="/docs">API</a><a class="button plain" href="/login">Sign in</a></nav></div>
+  <div class="wrap pitch">
+    <div><h1>Fix the address before you print the label</h1>
+      <p>PreCourier checks each cash-on-delivery order as it comes in. When something would send the parcel back, it asks the buyer to fix it while the parcel is still on your shelf.</p>
+      <div class="cta"><a class="button" href="/signup">Create your account</a><button class="plain" type="button" id="replay">Watch a label get fixed</button></div></div>
+    <div class="label held" id="label" aria-live="polite">
+      <div class="row"><span>Order 1042<br>Example</span><span class="cod">COD ₹1,200</span></div>
+      <address><span id="line">Near temple</span><br>Bengaluru<br>560001</address>
+      <div class="bars" aria-hidden="true"></div>
+      <p class="state" id="state">On hold: no house number</p></div>
+  </div>
+</div>
+<main>
+  <section class="steps wrap" id="how"><h2>What happens to an order</h2>
+    <ol><li><h3>It arrives from your store</h3><p>Shopify and WooCommerce orders come in on their own. Any other shop can send them through the API.</p></li>
+      <li><h3>PreCourier weighs the risk</h3><p>It compares the chance of a return with what a return costs you, using your own freight, margin and packaging figures.</p></li>
+      <li><h3>The buyer gets one message</h3><p>By WhatsApp, SMS or email, and only with their consent. They can correct the address, confirm, pay online or cancel.</p></li>
+      <li><h3>You ship, or you don't</h3><p>The order comes off hold in your store with the corrected address. If nobody answers in time, it is released anyway.</p></li></ol></section>
+  <section class="modes"><div class="wrap"><h2>Start by only watching</h2>
+    <table><thead><tr><th>Mode</th><th>What it does</th><th>What it never does</th></tr></thead><tbody>
+      <tr><th>Shadow</th><td>Records what it would have done with your real orders.</td><td>Contacts a buyer or changes an order.</td></tr>
+      <tr><th>Advisory</th><td>Messages buyers and passes on their corrections.</td><td>Holds a parcel.</td></tr>
+      <tr><th>Gateway</th><td>Holds a risky order until the buyer answers.</td><td>Holds past the time limit you set.</td></tr></tbody></table></div></section>
+  <section class="plain-list wrap"><h2>What you can check for yourself</h2>
+    <div><h3>Why each decision was made</h3><p>Every order shows its risk, the arithmetic behind the decision, and each message sent.</p></div>
+    <div><h3>Whether it helps at all</h3><p>Leave a share of orders alone as a control group, and compare what they earned with the rest.</p></div>
+    <div><h3>Where it was wrong</h3><p>The costliest returns are listed, along with what PreCourier did about each one.</p></div>
+    <div><h3>What happens when it breaks</h3><p>Orders are released. An error in PreCourier never stops a parcel from shipping.</p></div></section>
+</main>
+<footer><div class="wrap"><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/docs">API reference</a><a href="/login">Sign in</a></div></footer>
+</body></html>

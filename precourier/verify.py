@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from typing import Any, Optional, Tuple
+from typing import Any, Optional
 
 from .domain import Address
 
@@ -41,12 +41,17 @@ def merge_address(original: Address, patch: Address) -> Address:
 
 def verify_address_patch(original: Address, candidate: Address, *,
                          reference: Optional[Any] = None,
-                         carrier_valid: Optional[bool] = None) -> Verification:
+                         carrier_valid: Optional[bool] = None,
+                         typed_in_full: bool = False) -> Verification:
     """Verify identity-preserving, additive Indian address changes.
 
     The original address remains the source of truth on every rejection. This
     verifier checks structural facts only; it does not geocode or claim carrier
     serviceability without an injected carrier verdict.
+
+    `typed_in_full` is an address the buyer entered field by field on our own
+    page. The two checks against a wholesale rewrite guard against a misread
+    message; there is no message to misread, so they do not apply.
     """
     pincode = candidate.pincode.strip()
     if reference is not None:
@@ -63,12 +68,13 @@ def verify_address_patch(original: Address, candidate: Address, *,
                                 "the candidate city does not match the PIN")
     original_locality = _tokens(original.locality)
     candidate_text = _tokens(candidate.as_text())
-    if original_locality and not original_locality.intersection(candidate_text):
+    if not typed_in_full and original_locality and not original_locality.intersection(candidate_text):
         return Verification(False, "locality_dropped",
                             "the candidate removed the original locality")
     original_tokens = _tokens(original.as_text())
     candidate_tokens = _tokens(candidate.as_text())
-    if original_tokens and len(candidate_tokens) > max(3, len(original_tokens) * 3):
+    if (not typed_in_full and original_tokens
+            and len(candidate_tokens) > max(3, len(original_tokens) * 3)):
         return Verification(False, "rewrite_too_aggressive",
                             "the candidate rewrites too much of the submitted address")
     if carrier_valid is False:

@@ -14,7 +14,6 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .domain import ActionKind, Buyer, Channel, Order
-from .pii import normalise_phone
 from .states import Actor, Dispatch, Verdict, _simulated_message
 from .tenancy import Tenant
 
@@ -45,7 +44,7 @@ class WhatsApp:
     contact_template: str = ""
     payment_template: str = ""
     language: str = "en"
-    api_version: str = "v21.0"
+    api_version: str = "v25.0"
     post: Callable[[str, bytes, Dict[str, str]], Dict[str, Any]] = _post
 
     def template_for(self, action: ActionKind) -> str:
@@ -53,6 +52,17 @@ class WhatsApp:
                 ActionKind.CONTACT_VERIFY: self.contact_template,
                 ActionKind.PREPAID_CONVERSION: self.payment_template
                 }.get(action, "")
+
+    def send_text(self, to: str, text: str) -> str:
+        """Free text: WhatsApp allows it for 24 hours after the buyer writes."""
+        found = self.post(
+            "https://graph.facebook.com/%s/%s/messages"
+            % (self.api_version, self.phone_number_id),
+            json.dumps({"messaging_product": "whatsapp", "to": to,
+                        "type": "text", "text": {"body": text}}).encode(),
+            {"Authorization": "Bearer " + self.token,
+             "Content-Type": "application/json"})
+        return str(found["messages"][0]["id"])
 
     def send(self, to: str, template: str, parameters: List[str]) -> str:
         url = "https://graph.facebook.com/%s/%s/messages" % (

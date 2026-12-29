@@ -265,6 +265,7 @@ class Channel(str, enum.Enum):
     TELEGRAM = "telegram"
     WHATSAPP = "whatsapp"
     SMS = "sms"
+    EMAIL = "email"
 
 
 class LedgerReason(str, enum.Enum):

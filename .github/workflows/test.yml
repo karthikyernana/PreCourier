@@ -5,6 +5,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with: {fetch-depth: 0}   # one test opens a database from the first release
       - uses: actions/setup-python@v5
         with: {python-version: "3.13"}
       - run: pip install -r requirements-dev.txt
@@ -14,3 +15,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t precourier .
+      - name: It starts, serves the site, and backs up
+        run: |
+          docker run -d --name app -p 8000:8000 \
+            -e PRECOURIER_PEPPER=$(openssl rand -hex 32) \
+            -e PRECOURIER_PUBLIC_URL=https://app.example \
+            -e PRECOURIER_SIGNUP=closed precourier
+          curl -fsS --retry 20 --retry-delay 1 --retry-all-errors localhost:8000/health
+          curl -fsS localhost:8000/ | grep -q "Fix the address"
+          curl -fsS localhost:8000/static/console.js > /dev/null
+          docker exec app python -m precourier.admin backup /data/b.sealed
+          docker exec app python -m precourier.admin restore /data/b.sealed /data/r.db

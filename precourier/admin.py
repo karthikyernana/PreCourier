@@ -3,34 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import os
-import sqlite3
 from typing import Optional, Sequence
 
+from .accounts import AccountError, Accounts
 from .domain import Mode
+from .jobs import restore_backup, write_backup
 from .runtime import Runtime
 from .store.db import Database
 from .tenancy import (ROLES, issue_api_key, list_api_keys, load_tenant,
                       provision_merchant, revoke_api_key)
+from .vault import Vault, VaultError
 
 
-def backup(source: str, target: str) -> None:
-    """A consistent copy while the server keeps running, then checked."""
-    if not os.path.exists(source):
-        raise SystemExit("no database at %s" % source)
-    if os.path.exists(target):
-        raise SystemExit("%s already exists" % target)
-    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
-    src, dst = sqlite3.connect(source), sqlite3.connect(target)
-    try:
-        src.backup(dst)
-        result = dst.execute("PRAGMA integrity_check").fetchone()[0]
-    finally:
-        src.close()
-        dst.close()
-    os.chmod(target, 0o600)
-    if result != "ok":
-        raise SystemExit("backup failed its integrity check: %s" % result)
+def _vault() -> Vault:
+    key = (os.environ.get("PRECOURIER_ENCRYPTION_KEY")
+           or os.environ.get("PRECOURIER_PEPPER", ""))
+    if not key:
+        raise SystemExit("PRECOURIER_PEPPER must be set, the same as the server's")
+    return Vault(key)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -48,14 +40,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             command.add_argument("--label", default="")
         if name == "revoke-key":
             command.add_argument("key_id")
-    copy = commands.add_parser("backup")
-    copy.add_argument("target")
+    user = commands.add_parser("create-user", help="asks for a password")
+    user.add_argument("email")
+    user.add_argument("store")
+    commands.add_parser("backup", help="encrypted, while the server runs"
+                        ).add_argument("target")
+    restore = commands.add_parser("restore", help="decrypt into a new file")
+    restore.add_argument("source")
+    restore.add_argument("target")
     args = parser.parse_args(argv)
 
     path = os.environ.get("PRECOURIER_DB", "var/precourier.db")
     if args.command == "backup":
-        backup(path, args.target)
+        try:
+            write_backup(path, args.target, _vault())
+        except (FileNotFoundError, FileExistsError, RuntimeError) as exc:
+            raise SystemExit("not backed up: %s" % exc)
         print("backed up to %s" % args.target)
+        return 0
+    if args.command == "restore":
+        try:
+            restore_backup(args.source, args.target, _vault())
+        except (FileNotFoundError, FileExistsError, RuntimeError,
+                VaultError) as exc:
+            raise SystemExit("not restored: %s" % exc)
+        print("restored to %s" % args.target)
         return 0
     pepper = os.environ.get("PRECOURIER_PEPPER", "")
     if not pepper:
@@ -70,6 +79,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("created %s in shadow mode. Its costs and margin are example "
                   "values: set the real ones before trusting any figure."
                   % args.merchant_id)
+            return 0
+        if args.command == "create-user":
+            try:
+                token, email = Accounts(db, runtime, _vault()).sign_up(
+                    args.email, getpass.getpass("Password: "), args.store,
+                    verified=True)
+            except AccountError as exc:
+                raise SystemExit(str(exc))
+            if token is None:
+                raise SystemExit("%s already has an account" % email)
+            print("created; sign in at /login")
             return 0
         tenant = load_tenant(db, runtime, args.merchant_id)
         if args.command == "issue-key":

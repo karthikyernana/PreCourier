@@ -38,16 +38,21 @@ from fastapi.responses import JSONResponse
 from fastapi.responses import HTMLResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .. import delivery, razorpay, states
+from .. import billing, delivery, jobs, razorpay, states
+from .. import mailer as mail_config
+from ..accounts import Accounts
+from ..connections import Connections
+from ..mailer import Mailer
+from ..store.accounts import ConnectionRepo, OpsRepo
+from ..vault import Vault
 from .. import stores as store_config
 from .. import whatsapp as wa
 from ..audit import AuditLog
 from ..runtime import Runtime, SystemClock
 from ..store.db import SCHEMA_VERSION, Database
 from ..tenancy import list_merchants, load_tenant
-from . import channels, protect, schemas, v1
+from . import app_routes, channels, ops, pages, protect, schemas, v1
 from .deps import HTTP_422, AppState
-from ..console import CONSOLE_HTML
 from ..storefront import SHOP_HTML
 
 log = logging.getLogger("precourier.api")
@@ -72,6 +77,8 @@ def create_app(*, db: Optional[Database] = None,
                payments: Optional[razorpay.Razorpay] = None,
                whatsapp: Optional[wa.WhatsApp] = None,
                stores: Optional[Dict[str, Any]] = None,
+               mailer: Optional[Mailer] = None,
+               public_url: Optional[str] = None,
                sweeper: Optional[bool] = None) -> FastAPI:
     """Build the app.
 
@@ -97,7 +104,19 @@ def create_app(*, db: Optional[Database] = None,
                  else states.NoChannelActor())
     if payments is not None:
         actor = razorpay.PaymentActor(actor, payments)
+    mailer = mailer or mail_config.from_env()
+    public_url = (public_url if public_url is not None
+                  else os.environ.get("PRECOURIER_PUBLIC_URL", "")).rstrip("/")
+    # Without a secret there is nothing safe to encrypt with, so accounts and
+    # saved connections stay off. API keys work either way.
+    secret = os.environ.get("PRECOURIER_ENCRYPTION_KEY") or runtime.pepper
+    vault = Vault(secret) if secret else None
     app_state = AppState(
+        vault=vault, mailer=mailer, billing=billing.from_env(),
+        accounts=Accounts(db, runtime, vault) if vault else None,
+        connections=Connections(ConnectionRepo(db, runtime), vault,
+                                mailer=mailer, public_url=public_url)
+        if vault else None,
         db=db, runtime=runtime, audit=AuditLog(db, runtime),
         decider=decider if decider is not None
         else states.RuleDecider(payments=payments is not None),
@@ -115,17 +134,21 @@ def create_app(*, db: Optional[Database] = None,
         lifespan=_lifespan_with_sweeper if sweeper else None,
     )
     app.state.precourier = app_state
+    app.state.meter = ops.Meter()
     app.include_router(v1.router)
     app.include_router(channels.router)
+    app.include_router(app_routes.router)
+    app.include_router(ops.router)
+    app.include_router(pages.router)
 
     _install_handlers(app)
     _install_latency_header(app)
     protect.install(app)
     _install_health(app)
-    app.add_api_route("/console", lambda: HTMLResponse(CONSOLE_HTML),
-                     methods=["GET"], include_in_schema=False)
-    app.add_api_route("/shop", lambda: HTMLResponse(SHOP_HTML),
-                     methods=["GET"], include_in_schema=False)
+    if synthetic:
+        # The demo shop. A real deployment has no business serving one.
+        app.add_api_route("/shop", lambda: HTMLResponse(SHOP_HTML),
+                         methods=["GET"], include_in_schema=False)
     return app
 
 
@@ -198,6 +221,7 @@ def _install_latency_header(app: FastAPI) -> None:
         response = await call_next(request)
         elapsed_ms = int((time.monotonic() - started) * 1000)
         response.headers["X-Response-Time-Ms"] = str(elapsed_ms)
+        app.state.meter.record(response.status_code, elapsed_ms)
         if elapsed_ms > LATENCY_BUDGET_MS:
             log.warning("%s %s took %dms, over the %dms budget", request.method,
                         request.url.path, elapsed_ms, LATENCY_BUDGET_MS)
@@ -224,7 +248,9 @@ def _install_health(app: FastAPI) -> None:
         be disclosed wherever it is shown, and an API response is a surface.
         """
         app_state: AppState = request.app.state.precourier
-        problems = app_state.db.integrity_check()
+        # A full integrity check reads the whole file; `jobs` runs it daily.
+        last = OpsRepo(app_state.db, app_state.runtime).last_run("integrity")
+        problems = last is not None and last["detail"] != "ok"
         return schemas.HealthOut(
             status="ok" if not problems else "degraded", schema_version=SCHEMA_VERSION,
             mode="live" if isinstance(app_state.runtime.clock, SystemClock)
@@ -265,6 +291,8 @@ async def _sweep_forever(app: FastAPI) -> None:
             # decision -- a timer that protects fulfilment latency by damaging it.
             released = await asyncio.get_running_loop().run_in_executor(
                 None, sweep_all, app.state.precourier)
+            await asyncio.get_running_loop().run_in_executor(
+                None, jobs.tick, app.state.precourier)
             if released:
                 log.info("auto-released %d order(s) whose hold expired", released)
         except asyncio.CancelledError:
@@ -283,21 +311,32 @@ def sweep_all(app_state: AppState) -> int:
     --sweep` and this function are the same work.
     """
     total = 0
-    with app_state.lock:
-        merchants: List[Dict[str, Any]] = list_merchants(app_state.db)
-        for row in merchants:
-            if str(row.get("status", "active")) != "active":
-                continue
-            tenant = load_tenant(app_state.db, app_state.runtime,
-                                 str(row["id"]))
-            total += len(app_state.service(tenant).sweep())
-    # Outside the sweep's lock: delivery takes it only around database work.
+    merchants: List[Dict[str, Any]] = [
+        row for row in list_merchants(app_state.db)
+        if str(row.get("status", "active")) == "active"]
+    # Every expired hold first: a slow webhook must not delay a release.
     for row in merchants:
-        if str(row.get("status", "active")) == "active":
-            delivery.deliver(
-                load_tenant(app_state.db, app_state.runtime, str(row["id"])),
-                lock=app_state.lock)
+        try:
+            with app_state.lock_for(str(row["id"])):
+                tenant = load_tenant(app_state.db, app_state.runtime,
+                                     str(row["id"]))
+                total += len(app_state.service(tenant).sweep())
+        except Exception:                       # noqa: BLE001
+            # One merchant's trouble must not hold another merchant's parcels.
+            log.exception("sweep failed for %s", row["id"])
+    for row in merchants:
+        deliver_now(app_state, str(row["id"]))
     return total
+
+
+def deliver_now(app_state: AppState, merchant_id: str) -> None:
+    try:
+        delivery.deliver(
+            load_tenant(app_state.db, app_state.runtime, merchant_id),
+            lock=app_state.lock_for(merchant_id),
+            push=app_state.connections.push if app_state.connections else None)
+    except Exception:                           # noqa: BLE001
+        log.exception("delivery failed for %s", merchant_id)
 
 
 _DESCRIPTION = """

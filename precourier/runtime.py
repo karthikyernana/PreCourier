@@ -117,6 +117,7 @@ PREFIXES: Dict[str, str] = {
     "merchant": "mch",
     "api_key": "key",
     "user": "usr",
+    "account": "acc",
     "buyer": "byr",
     "order": "ord",
     "address": "adr",

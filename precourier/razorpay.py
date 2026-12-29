@@ -15,6 +15,7 @@ import os
 import urllib.request
 from typing import Any, Callable, Dict, Optional
 
+from . import http
 from .domain import ActionKind, Buyer, Order
 from .runtime import parse_ts
 from .states import Actor, Dispatch, Verdict
@@ -65,6 +66,24 @@ class Razorpay:
             "Authorization": "Basic " + token,
             "Content-Type": "application/json"})
         return {"id": str(found["id"]), "url": str(found["short_url"])}
+
+
+    def payment_for(self, link_id: str) -> str:
+        """The payment made on a link, when the webhook did not name it."""
+        found = http.call("GET", "%s/%s" % (API, link_id), None, {
+            "Authorization": http.basic(self.key_id, self.key_secret)})
+        for payment in found.get("payments") or []:
+            if payment.get("status") == "captured":
+                return str(payment["payment_id"])
+        return ""
+
+    def refund(self, payment_id: str, order_id: str) -> str:
+        """Refund in full. Razorpay refuses a second full refund."""
+        found = http.call(
+            "POST", "https://api.razorpay.com/v1/payments/%s/refund" % payment_id,
+            {"notes": {"order_id": order_id}},
+            {"Authorization": http.basic(self.key_id, self.key_secret)})
+        return str(found.get("id", ""))
 
 
 def from_env() -> Optional[Razorpay]:
