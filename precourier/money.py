@@ -78,6 +78,8 @@ def to_paise(value: Numeric) -> Paise:
         dec = Decimal(value)
     except (InvalidOperation, TypeError, ValueError):
         raise ValueError("cannot parse %r as rupees" % (value,))
+    if not dec.is_finite() or abs(dec) > 10 ** 12:
+        raise ValueError("%r is not a usable rupee amount" % (value,))
     return int((dec * RUPEE).to_integral_value(rounding="ROUND_HALF_UP"))
 
 
@@ -96,6 +98,8 @@ def to_bps(rate: Numeric) -> Bps:
             dec = Decimal(rate)
         except (InvalidOperation, TypeError, ValueError):
             raise ValueError("cannot parse %r as a rate" % (rate,))
+    if not dec.is_finite() or abs(dec) > 10 ** 6:
+        raise ValueError("%r is not a usable rate" % (rate,))
     return int((dec * BPS).to_integral_value(rounding="ROUND_HALF_UP"))
 
 

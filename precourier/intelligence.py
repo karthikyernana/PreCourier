@@ -15,7 +15,7 @@ import hashlib
 import json
 import math
 import re
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import FrozenSet, Any, Dict, Optional, Sequence, Tuple
 
 from .config import MerchantConfig
 from .domain import (ActionKind, Buyer, Cause, Diagnosis, Evidence, Order,
@@ -29,6 +29,7 @@ from .pii import normalise_phone
 
 
 _SIX_DIGITS = re.compile(r"^\d{6}$")
+_PINCODE = re.compile(r"(?<!\d)\d{3}\s?\d{3}(?!\d)")
 _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _HOUSE_NUMBER = re.compile(r"(?:^|\s|[,/-])\d+[A-Za-z]?(?:\s|$|[,/-])")
 _FLOOR_OR_FLAT = re.compile(r"\b(?:flat|floor|apt|apartment|unit|house|h\.no|hno)\b",
@@ -70,14 +71,20 @@ def _same_place(city: str, candidates: Sequence[str]) -> bool:
     return False
 
 
-def _placed_parts(value: str) -> Tuple[Optional[int], Optional[int]]:
+def _placed_parts(value: str, offset_minutes: int
+                  ) -> Tuple[Optional[int], Optional[int]]:
+    """Hour and weekday at the buyer's end. A naive timestamp is read as UTC."""
     if not value:
         return None, None
     try:
         parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+        local = parsed.astimezone(datetime.timezone(
+            datetime.timedelta(minutes=offset_minutes)))
+    except (ValueError, OverflowError):
         return None, None
-    return parsed.hour, parsed.weekday()
+    return local.hour, local.weekday()
 
 
 def _carrier_state(value: Any) -> str:
@@ -282,11 +289,14 @@ def build_features(
     elif not address.city:
         city_consistent = False
 
-    hour, weekday = _placed_parts(order.placed_at)
-    chars = len(address_text)
-    digit_ratio_ppm = (len(re.findall(r"\d", address_text)) * PPM // chars
+    hour, weekday = _placed_parts(
+        order.placed_at, config.tz_offset_minutes if config is not None else 330)
+    # A PIN is not a house number, and "000" inside one is not keyboard mashing.
+    street_text = _PINCODE.sub(" ", address_text).strip(" ,")
+    chars = len(street_text)
+    digit_ratio_ppm = (len(re.findall(r"\d", street_text)) * PPM // chars
                        if chars else 0)
-    repeated = bool(re.search(r"(.)\1\1", address_text, re.IGNORECASE))
+    repeated = bool(re.search(r"(.)\1\1", street_text, re.IGNORECASE))
     ratio_ppm: Optional[Ppm] = None
     if category_median_paise is not None and category_median_paise > 0:
         ratio_ppm = order.value_paise * PPM // category_median_paise
@@ -304,7 +314,7 @@ def build_features(
         order_id=order.id,
         merchant_id=order.merchant_id,
         address_token_count=len(tokens),
-        has_house_number=bool(_HOUSE_NUMBER.search(address_text)),
+        has_house_number=bool(_HOUSE_NUMBER.search(street_text)),
         has_floor_or_flat=bool(_FLOOR_OR_FLAT.search(address_text)),
         has_landmark=bool(_text(address.landmark)),
         has_locality=bool(_text(address.locality)),
@@ -545,6 +555,15 @@ def _validate_ppm(value: int, name: str) -> None:
         raise ValueError("%s must be within 0..%d, got %d" % (name, PPM, value))
 
 
+ACTION_BY_CAUSE = {
+    Cause.ADDRESS_DEFECT: ActionKind.ADDRESS_REPAIR,
+    Cause.UNREACHABLE_CONTACT: ActionKind.CONTACT_VERIFY,
+    Cause.WEAK_INTENT: ActionKind.PREPAID_CONVERSION,
+    Cause.REPEAT_RETURNER: ActionKind.CANCEL,
+    Cause.NOT_SERVICEABLE: ActionKind.PREPAID_CONVERSION,
+}
+
+
 def evaluate_gate(
     config: MerchantConfig,
     order: Order,
@@ -592,14 +611,7 @@ def evaluate_gate(
     loss = loss_on_rto(config, value)
     total_swing = swing(config, value)
     no_op_micro = weigh(-loss, p_rto) + weigh(margin, complement_ppm(p_rto))
-    action_by_cause = {
-        Cause.ADDRESS_DEFECT: ActionKind.ADDRESS_REPAIR,
-        Cause.UNREACHABLE_CONTACT: ActionKind.CONTACT_VERIFY,
-        Cause.WEAK_INTENT: ActionKind.PREPAID_CONVERSION,
-        Cause.REPEAT_RETURNER: ActionKind.CANCEL,
-        Cause.NOT_SERVICEABLE: ActionKind.PREPAID_CONVERSION,
-    }
-    action = action_by_cause.get(diagnosis.cause)
+    action = ACTION_BY_CAUSE.get(diagnosis.cause)
     if action is None:
         return GateVerdict(p_rto_ppm=p_rto, cause=diagnosis.cause,
                            reason="cause does not have a configured action",
@@ -664,6 +676,24 @@ def evaluate_gate(
 
 
 gate = evaluate_gate
+
+#: Actions the gate can price but the India-first MVP does not execute.
+MVP_DISABLED_ACTIONS = frozenset((
+    ActionKind.PREPAID_CONVERSION, ActionKind.PART_PAYMENT, ActionKind.CANCEL))
+
+
+def restrict_to_mvp(verdict: GateVerdict, *,
+                    allow: FrozenSet[ActionKind] = frozenset()) -> GateVerdict:
+    """Drop disabled actions. Production and the backtest both go through here."""
+    if verdict.action not in MVP_DISABLED_ACTIONS - allow:
+        return verdict
+    return dataclasses.replace(
+        verdict, action=ActionKind.NO_ACTION, incentive_paise=0,
+        hold_minutes=None,
+        reason="%s is not enabled in the India-first MVP; no action was taken"
+               % verdict.action.value,
+        gate_inputs={**verdict.gate_inputs,
+                     "unsupported_mvp_action": verdict.action.value})
 
 
 __all__ = [

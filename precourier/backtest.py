@@ -22,13 +22,15 @@ import json
 import math
 import os
 import tempfile
+import types
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from . import ledger
+from . import guards, ledger
 from .config import MerchantConfig, kolam_config
 from .domain import ActionKind, Buyer, Mode, Order, OrderState, OutcomeKind
 from .geo import REFERENCE
-from .intelligence import build_features, diagnose, evaluate_gate, rule_risk_score
+from .intelligence import (build_features, diagnose, evaluate_gate,
+                           restrict_to_mvp, rule_risk_score)
 from .money import PPM, Paise, format_paise
 from .runtime import SimClock, Runtime, CountingIds
 from .worldgen import WorldSpec
@@ -36,7 +38,7 @@ from .worldgen.experiment import Outcome as WorldOutcome
 from .worldgen.experiment import generate, respond
 
 
-REPORT_VERSION = "backtest-v1"
+REPORT_VERSION = "backtest-v2"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -129,20 +131,47 @@ def _truth_baseline(cfg: MerchantConfig, raw: Any, truth: Any) -> WorldOutcome:
         value_paise=int(raw.value_paise))
 
 
+def _score(cfg: MerchantConfig, raw: Any) -> Tuple[Order, Buyer, Any, Any]:
+    order, buyer = _order(raw), _buyer(raw.buyer)
+    features = build_features(
+        order, buyer, config=cfg, reference=REFERENCE,
+        cod_serviceable=getattr(raw, "cod_serviceable", None))
+    return order, buyer, features, rule_risk_score(features)
+
+
 def _best_block_threshold(spec: WorldSpec, orders: Sequence[Any], truths: Mapping[str, Any],
                           cfg: MerchantConfig) -> Tuple[int, ArmResult]:
-    candidates = sorted({0, PPM, *(int(t.p_return_ppm) for t in truths.values())})
-    best: Optional[Tuple[int, ArmResult]] = None
-    for threshold in candidates:
-        result = _run_arm(
-            "block_best", spec, orders, truths, cfg,
-            action_for=lambda raw, truth, _threshold=threshold:
-                (ActionKind.CANCEL if int(truth.p_return_ppm) >= _threshold
-                 else ActionKind.NO_ACTION, None))
-        if best is None or result.net_paise > best[1].net_paise:
-            best = (threshold, result)
-    assert best is not None
-    return best
+    """Cancel above the best threshold on the *observable* risk score.
+
+    The threshold is swept to its best in hindsight, but the ranking is one a
+    merchant could really compute: it never sees the true return probability.
+    One pass over orders sorted by score, so the sweep is O(n log n).
+    """
+    scores = {str(raw.id): _score(cfg, raw)[3].p_rto_ppm for raw in orders}
+
+    def gain_from_cancelling(raw: Any) -> int:
+        truth, value = truths[str(raw.id)], int(raw.value_paise)
+        nets = []
+        for action in (ActionKind.CANCEL, ActionKind.NO_ACTION):
+            outcome = respond(spec, truth, action, value_paise=value)
+            nets.append(_outcome_value(cfg, value, action, outcome)[0])
+        return nets[0] - nets[1]
+
+    ranked = sorted(orders, key=lambda raw: -scores[str(raw.id)])
+    best_gain, threshold, running = 0, PPM + 1, 0
+    for index, raw in enumerate(ranked):
+        running += gain_from_cancelling(raw)
+        score = scores[str(raw.id)]
+        last_of_score = (index + 1 == len(ranked)
+                         or scores[str(ranked[index + 1].id)] != score)
+        if last_of_score and running > best_gain:
+            best_gain, threshold = running, score
+    result = _run_arm(
+        "block_best", spec, orders, truths, cfg,
+        action_for=lambda raw, truth:
+            (ActionKind.CANCEL if scores[str(raw.id)] >= threshold
+             else ActionKind.NO_ACTION, None))
+    return threshold, result
 
 
 def _run_arm(name: str, spec: WorldSpec, orders: Sequence[Any],
@@ -198,25 +227,52 @@ def _run_arm(name: str, spec: WorldSpec, orders: Sequence[Any],
         decisions=tuple(decisions))
 
 
-def _agent_action(cfg: MerchantConfig, raw: Any, truth: Any) -> Tuple[ActionKind, Optional[Dict[str, Any]]]:
-    order = _order(raw)
-    buyer = _buyer(raw.buyer)
-    features = build_features(
-        order, buyer, config=cfg, reference=REFERENCE,
-        cod_serviceable=getattr(raw, "cod_serviceable", None))
-    score = rule_risk_score(features)
-    diagnosis = diagnose(features)
-    gate = evaluate_gate(cfg, order, score, diagnosis)
-    decision = {
-        "order_id": str(raw.id),
-        "p_rto_ppm": score.p_rto_ppm,
-        "cause": diagnosis.cause.value,
-        "action": gate.action.value,
-        "threshold_ppm": gate.threshold_ppm,
-        "expected_delta_micro": gate.expected_delta_micro,
-        "incentive_paise": gate.incentive_paise,
-    }
-    return gate.action, decision
+class _Agent:
+    """The shipped agent: same gate, same MVP restriction, same guardrails.
+
+    Stateful across one arm, because the budget and the frequency cap are.
+    """
+
+    def __init__(self, cfg: MerchantConfig) -> None:
+        self._cfg = cfg
+        self._spent: Dict[str, int] = {}             # month -> paise
+        self._contacted: Dict[str, List[str]] = {}   # buyer -> timestamps
+
+    def __call__(self, raw: Any, truth: Any
+                 ) -> Tuple[ActionKind, Optional[Dict[str, Any]]]:
+        order, buyer, features, score = _score(self._cfg, raw)
+        diagnosis = diagnose(features)
+        month = order.placed_at[:7]
+        gate = restrict_to_mvp(evaluate_gate(
+            self._cfg, order, score, diagnosis,
+            spent_this_month_paise=self._spent.get(month, 0)))
+        action, blocked = gate.action, ""
+        if action is not ActionKind.NO_ACTION:
+            clock = SimClock(order.placed_at)
+            tenant = types.SimpleNamespace(
+                config=self._cfg, runtime=Runtime(clock=clock, ids=CountingIds()))
+            since = clock.plus_hours(-24)
+            sent = self._contacted.setdefault(buyer.id, [])
+            guard = guards.check(
+                tenant, order, buyer, action,  # type: ignore[arg-type]
+                messages_last_24h=sum(1 for at in sent if at >= since),
+                spent_this_month=self._spent.get(month, 0))
+            if guard.allowed:
+                sent.append(clock.stamp())
+                self._spent[month] = (self._spent.get(month, 0)
+                                      + self._cfg.economics(action).cost_paise)
+            else:
+                action, blocked = ActionKind.NO_ACTION, guard.code
+        return action, {
+            "order_id": str(raw.id),
+            "p_rto_ppm": score.p_rto_ppm,
+            "cause": diagnosis.cause.value,
+            "action": action.value,
+            "blocked_reason": blocked,
+            "threshold_ppm": gate.threshold_ppm,
+            "expected_delta_micro": gate.expected_delta_micro,
+            "incentive_paise": 0,
+        }
 
 
 def run(seed: int = 42, *, n_orders: int = 500,
@@ -240,7 +296,7 @@ def run(seed: int = 42, *, n_orders: int = 500,
             threshold, block_best = _best_block_threshold(spec, orders, truths, cfg)
             agent = _run_arm(
                 "agent", spec, orders, truths, cfg,
-                action_for=lambda raw, truth: _agent_action(cfg, raw, truth))
+                action_for=_Agent(cfg))
             report: Dict[str, Any] = {
                 "report_version": REPORT_VERSION,
                 "provenance": "synthetic_world",
@@ -311,7 +367,7 @@ def sensitivity(*, seed: int = 42, n_orders: int = 500) -> List[Dict[str, Any]]:
                     truths = world.truths()
                     agent = _run_arm(
                         "agent", spec, tuple(world.orders), truths, cfg,
-                        action_for=lambda raw, truth: _agent_action(cfg, raw, truth))
+                        action_for=_Agent(cfg))
                     rows.append({
                         "repairable_share": repairable_share,
                         "effectiveness_haircut": haircut,

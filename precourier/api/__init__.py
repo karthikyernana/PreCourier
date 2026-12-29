@@ -38,7 +38,7 @@ from fastapi.responses import JSONResponse
 from fastapi.responses import HTMLResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .. import states
+from .. import delivery, razorpay, states
 from ..audit import AuditLog
 from ..runtime import Runtime, SystemClock
 from ..store.db import SCHEMA_VERSION, Database
@@ -46,6 +46,7 @@ from ..tenancy import list_merchants, load_tenant
 from . import schemas, v1
 from .deps import HTTP_422, AppState
 from ..console import CONSOLE_HTML
+from ..storefront import SHOP_HTML
 
 log = logging.getLogger("precourier.api")
 
@@ -66,6 +67,7 @@ def create_app(*, db: Optional[Database] = None,
                actor: Optional[states.Actor] = None,
                db_path: Optional[str] = None,
                synthetic: bool = False,
+               payments: Optional[razorpay.Razorpay] = None,
                sweeper: Optional[bool] = None) -> FastAPI:
     """Build the app.
 
@@ -84,11 +86,15 @@ def create_app(*, db: Optional[Database] = None,
     if sweeper is None:
         sweeper = isinstance(runtime.clock, SystemClock)
 
+    payments = payments or razorpay.from_env()
+    actor = actor if actor is not None else states.NoChannelActor()
+    if payments is not None:
+        actor = razorpay.PaymentActor(actor, payments)
     app_state = AppState(
         db=db, runtime=runtime, audit=AuditLog(db, runtime),
-        decider=decider if decider is not None else states.RuleDecider(),
-        actor=actor if actor is not None else states.NoChannelActor(),
-        synthetic=synthetic)
+        decider=decider if decider is not None
+        else states.RuleDecider(payments=payments is not None),
+        actor=actor, synthetic=synthetic, payments=payments)
 
     app = FastAPI(
         title="PreCourier",
@@ -107,6 +113,8 @@ def create_app(*, db: Optional[Database] = None,
     _install_health(app)
     app.add_api_route("/console", lambda: HTMLResponse(CONSOLE_HTML),
                      methods=["GET"], include_in_schema=False)
+    app.add_api_route("/shop", lambda: HTMLResponse(SHOP_HTML),
+                     methods=["GET"], include_in_schema=False)
     return app
 
 
@@ -117,7 +125,7 @@ def create_app(*, db: Optional[Database] = None,
 def _error(status_code: int, error: str, detail: str = "",
            order_id: Optional[str] = None) -> JSONResponse:
     body = schemas.ErrorOut(error=error, detail=detail,
-                            release=True, order_id=order_id)
+                            release=status_code >= 500, order_id=order_id)
     return JSONResponse(status_code=status_code, content=body.model_dump())
 
 
@@ -272,6 +280,12 @@ def sweep_all(app_state: AppState) -> int:
             tenant = load_tenant(app_state.db, app_state.runtime,
                                  str(row["id"]))
             total += len(app_state.service(tenant).sweep())
+    # Outside the sweep's lock: delivery takes it only around database work.
+    for row in merchants:
+        if str(row.get("status", "active")) == "active":
+            delivery.deliver(
+                load_tenant(app_state.db, app_state.runtime, str(row["id"])),
+                lock=app_state.lock)
     return total
 
 
@@ -285,10 +299,10 @@ produced the threshold, and what was done about it.
 ### The integration contract
 
 *   Branch on `release`. `true` means print. `false` means hold until `held_until`.
-*   **On any error, or any timeout, print the label.** Every error body from this API
-    carries `release: true` for that reason. A hold is never worth a stalled
-    dispatch queue, and every order is auto-released after `max_hold_minutes`
-    regardless of what this service does or fails to do.
+*   **On a 5xx or a timeout, print the label.** Those bodies carry `release: true`.
+    A 4xx means the request was rejected (bad key, bad body, unknown order): fix
+    it; it is not permission to ship. Every accepted order is auto-released after
+    `max_hold_minutes`.
 *   Send `Idempotency-Key` on writes. A replayed key returns the original response
     rather than deciding twice.
 *   Money is an integer number of paise, or a decimal string. Never a JSON number.

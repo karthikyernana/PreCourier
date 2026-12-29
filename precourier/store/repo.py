@@ -23,6 +23,7 @@ name, so the Postgres port stays inside `store/`.
 from __future__ import annotations
 
 import dataclasses
+import json
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .. import canonical
@@ -257,6 +258,12 @@ class OutboxRepo:
             "ORDER BY created_at, id LIMIT :lim",
             self._t.scope(now=self._t.runtime.stamp(), lim=max(1, min(limit, 500))))
         return [self._to_record(row) for row in rows]
+
+    def unsettled(self, order_id: str) -> List[OutboxRecord]:
+        return [self._to_record(row) for row in self._db.all(
+            "SELECT * FROM action_outbox WHERE merchant_id = :merchant_id "
+            "AND order_id = :o AND status IN ('pending', 'processing')",
+            self._t.scope(o=order_id))]
 
     def mark_processing(self, outbox_id: str) -> OutboxRecord:
         now = self._t.runtime.stamp()
@@ -686,6 +693,70 @@ class OrderRepo:
             "ORDER BY held_until LIMIT :lim",
             self._t.scope(now=now, lim=int(limit)))]
 
+    def stranded(self, cutoff: str, *, limit: int = 500) -> List[Order]:
+        """Orders stuck mid-pipeline with no hold deadline to release them."""
+        return [self._to_order(r) for r in self._db.all(
+            "SELECT * FROM orders WHERE merchant_id = :merchant_id "
+            "AND state IN ('received', 'scoring', 'diagnosing', 'deciding', 'acting') "
+            "AND held_until IS NULL AND updated_at <= :cutoff "
+            "ORDER BY updated_at LIMIT :lim",
+            self._t.scope(cutoff=cutoff, lim=int(limit)))]
+
+    def category_median(self, category: str, *, exclude: str,
+                        minimum: int = 20) -> Optional[Paise]:
+        """Median of recent order values in a category, once there is enough data."""
+        if not category:
+            return None
+        values = sorted(int(r["value_paise"]) for r in self._db.all(
+            "SELECT value_paise FROM orders WHERE merchant_id = :merchant_id "
+            "AND category = :c AND id <> :id ORDER BY created_at DESC LIMIT 1000",
+            self._t.scope(c=category, id=exclude)))
+        return values[len(values) // 2] if len(values) >= minimum else None
+
+    def pincode_rto_rate_ppm(self, pincode: str, *, minimum: int = 20) -> int:
+        """This merchant's RTO share for a PIN; 0 until there is enough data."""
+        if not pincode:
+            return 0
+        row = self._db.one(
+            "SELECT COUNT(*) AS n, SUM(x.kind = 'rto') AS rtos FROM outcomes x "
+            "JOIN orders o ON o.id = x.order_id "
+            "JOIN order_addresses a ON a.id = o.current_address_id "
+            "WHERE x.merchant_id = :merchant_id AND a.pincode = :p",
+            self._t.scope(p=pincode))
+        n = int(row["n"])
+        return int(row["rtos"]) * 1_000_000 // n if n >= minimum else 0
+
+    def costliest_returns(self, *, limit: int = 10) -> List[Dict[str, Any]]:
+        """Returned orders by rupees lost, with what was decided about each."""
+        return [dict(r) for r in self._db.all(
+            "SELECT o.id AS order_id, o.value_paise, "
+            "SUM(l.amount_paise) AS net_paise, "
+            "(SELECT d.action FROM decisions d WHERE d.order_id = o.id "
+            " AND d.merchant_id = o.merchant_id "
+            " ORDER BY d.created_at DESC LIMIT 1) AS action, "
+            "(SELECT d.reason FROM decisions d WHERE d.order_id = o.id "
+            " AND d.merchant_id = o.merchant_id "
+            " ORDER BY d.created_at DESC LIMIT 1) AS reason "
+            "FROM orders o JOIN outcomes x ON x.order_id = o.id "
+            "AND x.merchant_id = o.merchant_id "
+            "JOIN ledger_entries l ON l.order_id = o.id "
+            "AND l.merchant_id = o.merchant_id AND l.arm = 'live' "
+            "WHERE o.merchant_id = :merchant_id AND x.kind = 'rto' "
+            "GROUP BY o.id ORDER BY net_paise, o.id LIMIT :lim",
+            self._t.scope(lim=limit))]
+
+    def experiment_rows(self) -> List[Dict[str, Any]]:
+        """Every decision with its order's outcome and live-arm money."""
+        return [dict(r) for r in self._db.all(
+            "SELECT d.order_id, d.gate_inputs_json, x.kind, "
+            "(SELECT SUM(l.amount_paise) FROM ledger_entries l "
+            " WHERE l.order_id = d.order_id AND l.merchant_id = d.merchant_id "
+            " AND l.arm = 'live') AS net_paise "
+            "FROM decisions d JOIN outcomes x ON x.order_id = d.order_id "
+            "AND x.merchant_id = d.merchant_id "
+            "WHERE d.merchant_id = :merchant_id ORDER BY d.created_at",
+            self._t.scope())]
+
     def count_by_state(self) -> Dict[str, int]:
         return {str(r["state"]): int(r["n"]) for r in self._db.all(
             "SELECT state, COUNT(*) AS n FROM orders "
@@ -880,16 +951,15 @@ def _to_revision(row: Any) -> AddressRevision:
 
 
 def _address_payload(address: Address) -> Dict[str, Any]:
-    """Address fields for an audit payload, with the free-text lines kept.
+    """What the audit log says about an address: a fingerprint, never the text.
 
-    Unlike an export, the audit log intentionally retains the address: it is the
-    record of what was changed, and redacting it would make an address repair
-    unreviewable. `pii.redact` is applied at the export boundary instead.
+    The text is in `order_addresses`, numbered by the revision the entry names.
+    The digest lets an auditor check that the two still agree.
     """
-    return {"line1": address.line1, "line2": address.line2,
-            "landmark": address.landmark, "locality": address.locality,
-            "city": address.city, "state": address.state,
-            "pincode": address.pincode}
+    fields = dataclasses.asdict(address)
+    return {"pincode": address.pincode, "city": address.city,
+            "sha256": canonical.sha256_hex(canonical.dumpb(fields)),
+            "fields": sorted(k for k, v in fields.items() if v)}
 
 
 # ==========================================================================
@@ -1043,12 +1113,15 @@ class LedgerRepo:
             "  AND order_id = :o",
             self._t.scope(arm=arm, o=order_id), default=0))
 
-    def by_reason(self, *, arm: str = "live") -> Dict[str, Paise]:
+    def by_reason(self, *, arm: str = "live",
+                  since: Optional[str] = None) -> Dict[str, Paise]:
         """Totals per reason. This is the ROI report's body."""
         return {str(r["reason"]): int(r["total"]) for r in self._db.all(
             "SELECT reason, SUM(amount_paise) AS total FROM ledger_entries "
             "WHERE merchant_id = :merchant_id AND arm = :arm "
-            "GROUP BY reason ORDER BY reason", self._t.scope(arm=arm))}
+            "AND created_at >= :since "
+            "GROUP BY reason ORDER BY reason",
+            self._t.scope(arm=arm, since=since or ""))}
 
     def arms(self) -> List[str]:
         return [str(r["arm"]) for r in self._db.all(
@@ -1435,6 +1508,9 @@ class OutcomeRepo:
         reported_at = reported_at or now
 
         with self._db.tx():
+            paid = PaymentRepo(self._t).for_order(order_id)
+            if kind is OutcomeKind.DELIVERED and paid and paid["paid_at"]:
+                kind = OutcomeKind.PREPAID_DELIVERED
             existing = self.find(order_id)
             if existing is not None:
                 if existing.kind is kind:
@@ -1519,7 +1595,9 @@ class OutcomeRepo:
         return int(self._db.scalar(
             "SELECT COALESCE(SUM(incentive_paise), 0) FROM actions "
             "WHERE merchant_id = :merchant_id AND order_id = :o "
-            "  AND status = 'succeeded'",
+            "  AND status = 'succeeded' AND (kind <> 'prepaid_conversion' "
+            "  OR EXISTS (SELECT 1 FROM payment_links p WHERE p.order_id = :o "
+            "  AND p.merchant_id = :merchant_id AND p.paid_at IS NOT NULL))",
             self._t.scope(o=order_id), default=0))
 
     def find(self, order_id: str) -> Optional[Outcome]:
@@ -1540,7 +1618,7 @@ class OutcomeRepo:
                "WHERE merchant_id = :merchant_id")
         params = self._t.scope()
         if since:
-            sql += " AND reported_at >= :since"
+            sql += " AND created_at >= :since"
             params["since"] = since
         return {str(r["kind"]): int(r["n"])
                 for r in self._db.all(sql + " GROUP BY kind", params)}
@@ -1598,3 +1676,246 @@ class IdempotencyRepo:
             self._t.scope(k=key, e=endpoint, h=request_hash,
                           r=canonical.dumps(response), s=int(status_code),
                           at=self._t.runtime.stamp()))
+
+
+# ==========================================================================
+# models, learned effectiveness, webhooks
+# ==========================================================================
+
+class ModelRepo:
+    """The merchant's model registry. At most one model is active."""
+
+    def __init__(self, tenant: Tenant) -> None:
+        self._t = tenant
+        self._db = tenant.db
+
+    def register(self, result: Dict[str, Any], *, promote: bool) -> str:
+        version = "%s-%s" % (result["winner"], self._t.runtime.new_id("model"))
+        now = self._t.runtime.stamp()
+        with self._db.tx():
+            if promote:
+                self.retire()
+            self._db.insert("models", {
+                "version": version, "merchant_id": self._t.merchant_id,
+                "kind": result["winner"], "n_labels": result["n_labels"],
+                "metrics_json": canonical.dumps(result["metrics"]),
+                "feature_list_json": canonical.dumps(
+                    result["artefact"]["features"]),
+                # Holds floats, so plain JSON: it is never hashed.
+                "artefact_json": json.dumps(result["artefact"]),
+                "promoted_at": now if promote else None, "created_at": now})
+            self._t.audit.append(
+                self._t.merchant_id,
+                AuditKind.MODEL_PROMOTED if promote else AuditKind.MODEL_REJECTED,
+                {"version": version, "n_labels": result["n_labels"]},
+                actor="system")
+        return version
+
+    def retire(self) -> None:
+        """Fall back to the rule score."""
+        self._db.execute(
+            "UPDATE models SET retired_at = :now WHERE merchant_id = :merchant_id "
+            "AND retired_at IS NULL AND promoted_at IS NOT NULL",
+            self._t.scope(now=self._t.runtime.stamp()))
+
+    def active(self) -> Optional[Tuple[str, Dict[str, Any]]]:
+        row = self._db.one(
+            "SELECT version, artefact_json FROM models "
+            "WHERE merchant_id = :merchant_id AND promoted_at IS NOT NULL "
+            "AND retired_at IS NULL ORDER BY promoted_at DESC LIMIT 1",
+            self._t.scope())
+        if row is None:
+            return None
+        return str(row["version"]), json.loads(str(row["artefact_json"]))
+
+    def all(self) -> List[Dict[str, Any]]:
+        return [{"version": str(r["version"]), "kind": str(r["kind"]),
+                 "n_labels": int(r["n_labels"]),
+                 "active": r["promoted_at"] is not None and r["retired_at"] is None,
+                 "metrics": canonical.loads(str(r["metrics_json"])),
+                 "created_at": str(r["created_at"])}
+                for r in self._db.all(
+                    "SELECT * FROM models WHERE merchant_id = :merchant_id "
+                    "ORDER BY created_at DESC, version DESC", self._t.scope())]
+
+    def training_examples(self) -> List[Tuple[Dict[str, Any], int, int]]:
+        """Decision-time features joined to real outcomes, oldest first.
+
+        Only orders nobody contacted: an intervention changes the outcome, and
+        training on it would teach the model that risky orders are safe.
+        """
+        rows = self._db.all(
+            "SELECT f.payload_json, s.raw_ppm, x.kind FROM features f "
+            "JOIN outcomes x ON x.order_id = f.order_id "
+            "  AND x.merchant_id = f.merchant_id "
+            "JOIN risk_scores s ON s.features_id = f.id "
+            "WHERE f.merchant_id = :merchant_id AND x.kind IN ('delivered', 'rto') "
+            "AND NOT EXISTS (SELECT 1 FROM actions a WHERE a.order_id = f.order_id "
+            "  AND a.merchant_id = f.merchant_id AND a.status = 'succeeded') "
+            "ORDER BY x.created_at, f.order_id", self._t.scope())
+        return [(canonical.loads(str(r["payload_json"])), int(r["raw_ppm"] or 0),
+                 int(r["kind"] == "rto")) for r in rows]
+
+
+class EffectivenessRepo:
+    """How often each action prevents the return it was aimed at (PRD section 7).
+
+    A Beta-Bernoulli posterior mean: the prior counts as `PRIOR_WEIGHT` returns,
+    and each treated order adds its predicted return probability as an expected
+    return, less the returns actually seen. It is only as honest as the model's
+    calibration, because there is no control group.
+    """
+
+    PRIOR_PPM = 550_000
+    PRIOR_WEIGHT = 30
+    MIN_TRIALS = 30
+
+    def __init__(self, tenant: Tenant) -> None:
+        self._t = tenant
+        self._db = tenant.db
+
+    def ppm(self, action: ActionKind, cause: str) -> int:
+        row = self._db.one(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(s.p_rto_ppm), 0) AS expected, "
+            "COALESCE(SUM(x.kind = 'rto'), 0) AS returned FROM actions a "
+            "JOIN decisions d ON d.id = a.decision_id "
+            "JOIN diagnoses g ON g.id = d.diagnosis_id "
+            "JOIN risk_scores s ON s.id = d.risk_score_id "
+            "JOIN outcomes x ON x.order_id = a.order_id "
+            "WHERE a.merchant_id = :merchant_id AND a.kind = :kind "
+            "AND g.cause = :cause AND a.status = 'succeeded' "
+            "AND x.kind IN ('delivered', 'rto', 'prepaid_delivered')",
+            self._t.scope(kind=action.value, cause=cause))
+        if int(row["n"]) < self.MIN_TRIALS:
+            return self.PRIOR_PPM
+        expected = int(row["expected"]) // 1000      # thousandths of a return
+        prior = self.PRIOR_WEIGHT * 1000
+        prevented = max(0, expected - int(row["returned"]) * 1000)
+        value = ((prior * self.PRIOR_PPM + prevented * 1_000_000)
+                 // (prior + expected))
+        return max(50_000, min(900_000, value))
+
+
+class PaymentRepo:
+    """Payment links and whether they were paid."""
+
+    def __init__(self, tenant: Tenant) -> None:
+        self._t = tenant
+        self._db = tenant.db
+
+    def add(self, link_id: str, order_id: str, amount_paise: Paise,
+            url: str) -> None:
+        self._db.insert("payment_links", {
+            "id": link_id, "merchant_id": self._t.merchant_id,
+            "order_id": order_id, "amount_paise": amount_paise, "url": url,
+            "created_at": self._t.runtime.stamp()})
+
+    def find(self, link_id: str) -> Optional[Dict[str, Any]]:
+        row = self._db.one(
+            "SELECT * FROM payment_links "
+            "WHERE merchant_id = :merchant_id AND id = :id",
+            self._t.scope(id=link_id))
+        return dict(row) if row is not None else None
+
+    def for_order(self, order_id: str) -> Optional[Dict[str, Any]]:
+        """The paid link if there is one, else the latest."""
+        row = self._db.one(
+            "SELECT * FROM payment_links WHERE merchant_id = :merchant_id "
+            "AND order_id = :o ORDER BY (paid_at IS NULL), created_at DESC LIMIT 1",
+            self._t.scope(o=order_id))
+        return dict(row) if row is not None else None
+
+    def mark_paid(self, link_id: str) -> None:
+        self._db.execute(
+            "UPDATE payment_links SET paid_at = :at "
+            "WHERE merchant_id = :merchant_id AND id = :id AND paid_at IS NULL",
+            self._t.scope(id=link_id, at=self._t.runtime.stamp()))
+
+
+class WebhookRepo:
+    """Merchant endpoints and the delivery log, which is also the retry queue."""
+
+    MAX_ATTEMPTS = 5
+
+    def __init__(self, tenant: Tenant) -> None:
+        self._t = tenant
+        self._db = tenant.db
+
+    def add(self, url: str, secret: str) -> str:
+        endpoint_id = self._t.runtime.new_id("webhook")
+        with self._db.tx():
+            # Start at the current tail: a new endpoint is not sent history.
+            after = int(self._db.scalar(
+                "SELECT MAX(seq) FROM audit_log WHERE merchant_id = :merchant_id",
+                self._t.scope(), default=0))
+            self._db.insert("webhook_endpoints", {
+                "id": endpoint_id, "merchant_id": self._t.merchant_id,
+                "url": url, "secret": secret, "events": str(after),
+                "created_at": self._t.runtime.stamp()})
+        return endpoint_id
+
+    def endpoints(self) -> List[Dict[str, Any]]:
+        return [dict(r) for r in self._db.all(
+            "SELECT id, url, secret, events, created_at FROM webhook_endpoints "
+            "WHERE merchant_id = :merchant_id AND active = 1", self._t.scope())]
+
+    def remove(self, endpoint_id: str) -> bool:
+        return self._db.execute(
+            "UPDATE webhook_endpoints SET active = 0 "
+            "WHERE merchant_id = :merchant_id AND id = :id AND active = 1",
+            self._t.scope(id=endpoint_id)).rowcount > 0
+
+    def new_events(self, endpoint: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Audit rows this endpoint has not looked at, moving its cursor on."""
+        rows = [dict(r) for r in self._db.all(
+            "SELECT seq, kind, order_id, payload_json, created_at FROM audit_log "
+            "WHERE merchant_id = :merchant_id AND seq > :after "
+            "ORDER BY seq LIMIT 500",
+            self._t.scope(after=int(endpoint["events"])))]
+        if rows:
+            # `events` holds the cursor; every endpoint receives every event.
+            self._db.execute(
+                "UPDATE webhook_endpoints SET events = :c "
+                "WHERE merchant_id = :merchant_id AND id = :id",
+                self._t.scope(id=endpoint["id"], c=str(rows[-1]["seq"])))
+        return rows
+
+    def queue(self, endpoint_id: str, event: str, order_id: Optional[str],
+              body: str, signature: str) -> None:
+        self._db.insert("webhook_deliveries", {
+            "id": self._t.runtime.new_id("delivery"),
+            "merchant_id": self._t.merchant_id, "endpoint_id": endpoint_id,
+            "event": event, "order_id": order_id, "payload_json": body,
+            "signature": signature, "created_at": self._t.runtime.stamp()})
+
+    def pending(self, *, limit: int = 100) -> List[Dict[str, Any]]:
+        return [dict(r) for r in self._db.all(
+            "SELECT d.id, d.payload_json, d.event, e.url, e.secret "
+            "FROM webhook_deliveries d JOIN webhook_endpoints e "
+            "ON e.id = d.endpoint_id WHERE d.merchant_id = :merchant_id "
+            "AND d.delivered_at IS NULL AND d.attempts < :max AND e.active = 1 "
+            "ORDER BY d.created_at, d.id LIMIT :lim",
+            self._t.scope(max=self.MAX_ATTEMPTS, lim=limit))]
+
+    def record(self, delivery_id: str, status_code: Optional[int],
+               error: str = "") -> None:
+        ok = status_code is not None and 200 <= status_code < 300
+        self._db.execute(
+            "UPDATE webhook_deliveries SET attempts = attempts + 1, "
+            "status_code = :s, error = :e, delivered_at = :at "
+            "WHERE merchant_id = :merchant_id AND id = :id",
+            self._t.scope(id=delivery_id, s=status_code, e=error[:300],
+                          at=self._t.runtime.stamp() if ok else None))
+
+    def replay(self, delivery_id: str) -> bool:
+        return self._db.execute(
+            "UPDATE webhook_deliveries SET attempts = 0, delivered_at = NULL "
+            "WHERE merchant_id = :merchant_id AND id = :id",
+            self._t.scope(id=delivery_id)).rowcount > 0
+
+    def log(self, *, limit: int = 100) -> List[Dict[str, Any]]:
+        return [dict(r) for r in self._db.all(
+            "SELECT id, endpoint_id, event, order_id, attempts, status_code, "
+            "error, created_at, delivered_at FROM webhook_deliveries "
+            "WHERE merchant_id = :merchant_id ORDER BY created_at DESC, id DESC "
+            "LIMIT :lim", self._t.scope(lim=limit))]

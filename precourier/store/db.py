@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+import threading
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
 
 SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -76,6 +77,9 @@ class Database:
     def __init__(self, conn: sqlite3.Connection, path: str) -> None:
         self._conn = conn
         self.path = path
+        #: One connection, many threads. Held for a whole transaction, so a second
+        #: thread can neither join another's transaction nor read its tail mid-write.
+        self._lock = threading.RLock()
 
     # ---------------------------------------------------------------- opening
 
@@ -130,6 +134,14 @@ class Database:
             ddl = handle.read()
         # executescript() commits any open transaction, so it runs outside `tx`.
         self._conn.executescript(ddl)
+        # `IF NOT EXISTS` does not add columns to a database made earlier.
+        have = {r["name"] for r in self._conn.execute(
+            "PRAGMA table_info(merchant_config)").fetchall()}
+        for column in ("holdout_rate_percent", "prepaid_enabled"):
+            if column not in have:
+                self._conn.execute(
+                    "ALTER TABLE merchant_config ADD COLUMN %s "
+                    "INTEGER NOT NULL DEFAULT 0" % column)
         row = self._conn.execute(
             "SELECT MAX(version) AS v FROM schema_version").fetchone()
         if row is None or row["v"] is None:
@@ -166,35 +178,40 @@ class Database:
         starting a second one, so a repo method that writes an audit row can be
         called either standalone or inside a larger unit of work.
         """
-        if self._conn.in_transaction:
-            yield self
-            return
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield self
-        except BaseException:
-            self._conn.execute("ROLLBACK")
-            raise
-        else:
-            self._conn.execute("COMMIT")
+        with self._lock:
+            if self._conn.in_transaction:
+                yield self
+                return
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
 
     # ----------------------------------------------------------------- access
 
     def execute(self, sql: str, params: Optional[Dict[str, Any]] = None
                 ) -> sqlite3.Cursor:
-        return self._conn.execute(sql, params or {})
+        with self._lock:
+            return self._conn.execute(sql, params or {})
 
     def executemany(self, sql: str,
                     rows: Iterable[Dict[str, Any]]) -> sqlite3.Cursor:
-        return self._conn.executemany(sql, list(rows))
+        with self._lock:
+            return self._conn.executemany(sql, list(rows))
 
     def one(self, sql: str, params: Optional[Dict[str, Any]] = None
             ) -> Optional[sqlite3.Row]:
-        return self._conn.execute(sql, params or {}).fetchone()
+        with self._lock:
+            return self._conn.execute(sql, params or {}).fetchone()
 
     def all(self, sql: str, params: Optional[Dict[str, Any]] = None
             ) -> List[sqlite3.Row]:
-        return list(self._conn.execute(sql, params or {}).fetchall())
+        with self._lock:
+            return list(self._conn.execute(sql, params or {}).fetchall())
 
     def scalar(self, sql: str, params: Optional[Dict[str, Any]] = None,
                default: Any = None) -> Any:
@@ -212,7 +229,8 @@ class Database:
             _safe_identifier(table),
             ", ".join(_safe_identifier(c) for c in columns),
             ", ".join(":" + c for c in columns))
-        self._conn.execute(sql, values)
+        with self._lock:
+            self._conn.execute(sql, values)
 
     def exists(self, sql: str, params: Optional[Dict[str, Any]] = None) -> bool:
         return self.one(sql, params) is not None

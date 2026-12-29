@@ -481,12 +481,9 @@ def test_the_fail_open_does_not_leak_the_exception_text():
     assert "traceback" not in str(body).lower()
 
 
-def test_every_error_body_tells_the_caller_to_print_the_label():
-    """The integration contract, asserted on the errors rather than the successes.
-
-    A gateway-mode integration blocked on a non-2xx with no instruction has to guess,
-    and the guess that costs money is "wait". So `release: true` is on every error
-    shape this API can produce.
+def test_a_rejected_request_is_never_an_instruction_to_ship():
+    """`docs/API-CONTRACTS.md`: auth failures, bad bodies and unknown orders must
+    not be read as permission to ship. Only our own failure (5xx) says print.
     """
     h = Harness()
     cases = [
@@ -498,7 +495,7 @@ def test_every_error_body_tells_the_caller_to_print_the_label():
     for response in cases:
         assert response.status_code >= 400
         body = response.json()
-        assert body["release"] is True, (response.status_code, body)
+        assert body["release"] is False, (response.status_code, body)
         assert body["error"]
 
 
@@ -665,7 +662,7 @@ def test_a_duplicate_external_id_is_a_conflict_not_a_second_order():
     assert first.status_code == 200
     second = h.post_order(external_id="SHOP-1")
     assert second.status_code == 409
-    assert second.json()["release"] is True
+    assert second.json()["release"] is False
 
 
 def test_the_same_key_with_a_different_body_is_a_conflict():
@@ -681,7 +678,7 @@ def test_the_same_key_with_a_different_body_is_a_conflict():
     response = h.post_order(external_id="SHOP-2", key="feed-1", value="999.00")
     assert response.status_code == 409
     assert "already used for a different request" in response.json()["detail"]
-    assert response.json()["release"] is True
+    assert response.json()["release"] is False
     assert h.tenant.db.scalar(
         "SELECT COUNT(*) FROM orders WHERE merchant_id = :merchant_id",
         h.tenant.scope(), default=0) == 1

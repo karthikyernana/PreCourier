@@ -111,6 +111,8 @@ CREATE TABLE IF NOT EXISTS merchant_config (
     max_ece_to_promote_ppm           INTEGER NOT NULL CHECK (max_ece_to_promote_ppm > 0),
 
     origin_pincode                   TEXT NOT NULL DEFAULT '',
+    holdout_rate_percent             INTEGER NOT NULL DEFAULT 0,
+    prepaid_enabled                  INTEGER NOT NULL DEFAULT 0,
     updated_at                       TEXT NOT NULL
 );
 
@@ -425,6 +427,18 @@ CREATE INDEX IF NOT EXISTS audit_merchant_order ON audit_log(merchant_id, order_
 -- ==========================================================================
 -- learning
 -- ==========================================================================
+
+CREATE TABLE IF NOT EXISTS payment_links (
+    id            TEXT NOT NULL PRIMARY KEY,
+    merchant_id   TEXT NOT NULL REFERENCES merchants(id),
+    order_id      TEXT NOT NULL REFERENCES orders(id),
+    amount_paise  INTEGER NOT NULL CHECK (amount_paise > 0),
+    url           TEXT NOT NULL,
+    paid_at       TEXT,
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS payment_links_order
+    ON payment_links(merchant_id, order_id);
 
 CREATE TABLE IF NOT EXISTS models (
     version               TEXT NOT NULL PRIMARY KEY,

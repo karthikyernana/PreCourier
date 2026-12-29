@@ -155,6 +155,8 @@ TRANSITIONS: Dict[OrderState, FrozenSet[OrderState]] = {
         OrderState.SHIPPED,
         # Some merchants report a terminal outcome without a shipped event.
         OrderState.DELIVERED, OrderState.RTO,
+        # Cancelled after release: a buyer in advisory mode, or the carrier.
+        OrderState.CANCELLED,
     }),
     OrderState.SHIPPED: frozenset({OrderState.DELIVERED, OrderState.RTO}),
 

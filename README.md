@@ -12,11 +12,29 @@ order intake -> observable rule risk -> cause evidence -> ledger gate
   -> append-only address revision -> release -> delivered/RTO outcome -> report
 ```
 
-The default application uses a deterministic rule model and no outbound provider. It does not call WhatsApp, SMS, Telegram, carriers, stores, or payment providers. Synthetic backtest results are labelled synthetic and are not customer evidence. The simulated channel exists only in automated verification tests and is not selected by a normal application launch.
+The default application uses a deterministic rule model and no message channel. Signed webhooks go to endpoints a merchant registers, an LLM is called only when `LLM_BASE_URL` is set, and Telegram only by the demo when configured. Razorpay is called only when its keys are set. There is no WhatsApp, SMS, store or live carrier integration. Synthetic backtest results are labelled synthetic and are not customer evidence. The simulated channel exists only in automated verification tests and is not selected by a normal application launch.
+
+## Try it
+
+```bash
+python3 -m venv .venv
+./.venv/bin/pip install -r requirements-dev.txt
+./.venv/bin/python -m precourier.demo
+```
+
+It prints a test key. Paste it into `http://127.0.0.1:8000/shop` to place an order and reply to it, then into `/console` to see the decision. For messages on a real phone: create a bot with @BotFather, send it a message, set `TELEGRAM_BOT_TOKEN`, run `python -m precourier.telegram` to get your chat ID, set `TELEGRAM_CHAT_ID`, then start the demo.
+
+**Prepaid links (Razorpay, test mode first).** Set `RAZORPAY_MERCHANT_ID`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and `RAZORPAY_WEBHOOK_SECRET`, turn on `prepaid_enabled` in the merchant policy, and point a Razorpay webhook for `payment_link.paid` at `https://<your-server>/v1/payments/razorpay/<merchant_id>`. Razorpay must be able to reach that address, so it will not work against `127.0.0.1`. The buyer's phone number is sent to Razorpay.
+
+**Control group.** Set `holdout_rate_percent` to leave that share of actionable orders untouched, then read `/v1/reports/incrementality` or the console's Money page.
+
+`python -m precourier.train` trains and calibrates the risk model on the synthetic world. A merchant's own model is trained with `POST /v1/models/train` once they have enough outcomes; it is promoted only if calibrated, and the rule score is the fallback.
 
 ## Run
 
 ```bash
+python3 -m venv .venv
+./.venv/bin/pip install -r requirements-dev.txt
 ./.venv/bin/pytest -q
 ./.venv/bin/python -m precourier.backtest --seed 42
 ```
@@ -61,7 +79,7 @@ curl http://127.0.0.1:8000/v1/health
 1. In Swagger, authorize with the `PRECOURIER_API_KEY` printed by `tools/provision_local.py`.
 2. Call `POST /v1/orders` with a merchant order. The default app has no outbound channel, so this verifies scoring and safe release behavior only.
 3. Copy the returned `order_id` and call `GET /v1/orders/{order_id}/messages`.
-4. Confirm the response says `release: true`, `state: released_for_dispatch`, and `blocked_reason: no_channel` when no channel is configured.
+4. The step 2 response says `release: true`, `state: released_for_dispatch`, and `blocked_reason: no_channel` when no channel is configured. The messages list from step 3 is empty.
 5. Call `POST /v1/outcomes` with `kind: delivered` or `rto`.
 6. Call `GET /v1/orders/{order_id}` to inspect features, risk, diagnosis, messages, address revisions, transitions, and ledger-related outcome data.
 7. Call `GET /v1/reports/roi` and `GET /v1/audit` to inspect the merchant report and verified audit chain.

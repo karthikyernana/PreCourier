@@ -12,24 +12,33 @@ order.
 
 from __future__ import annotations
 
+import json
+import secrets
 from typing import Any, Dict, List, Optional
 
+from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from .. import states
-from ..domain import Address, Channel, Mode, OutcomeKind
+from ..domain import ActionKind, Address, Channel, Mode, OutcomeKind
 from ..config import MerchantConfig
 from ..geo import REFERENCE
 from ..ledger import breakdown as ledger_breakdown
 from ..money import format_paise, to_bps, to_paise
-from ..verify import verify_address_patch
-from ..reporting import roi_report
+from ..pii import normalise_phone
+from ..runtime import format_ts, parse_ts
+from ..verify import merge_address, verify_address_patch
+from .. import delivery, ml
+from ..webhooks import verify_payload
+from ..extract import extract_address
+from ..reporting import incrementality, roi_report
 from ..historical import HistoricalImportError, project_csv
 from ..store.repo import (ActionRepo, BuyerRepo, Conflict, DecisionRepo,
-                          MessageRepo, NotFound, OrderRepo, OutcomeRepo,
-                          ReasoningRepo)
+                          MessageRepo, ModelRepo, NotFound, OrderRepo,
+                          OutcomeRepo, PaymentRepo, ReasoningRepo,
+                          WebhookRepo)
 from ..tenancy import (ApiKeyRecord, Tenant, issue_api_key, list_api_keys,
-                       save_config, revoke_api_key)
+                       save_config, revoke_api_key, load_tenant)
 from . import schemas
 from .deps import (HTTP_422, Idempotent, get_tenant, idempotency_key,
                    state_of)
@@ -55,7 +64,15 @@ def _config_out(tenant: Tenant) -> Dict[str, Any]:
         reply_window_hours=config.reply_window_hours,
         decision_latency_budget_ms=config.decision_latency_budget_ms,
         max_paid_actions_per_order=config.max_paid_actions_per_order,
-        max_messages_per_buyer_24h=config.max_messages_per_buyer_24h).model_dump()
+        max_messages_per_buyer_24h=config.max_messages_per_buyer_24h,
+        auto_cancel_enabled=config.auto_cancel_enabled,
+        value_review_threshold_paise=config.value_review_threshold_paise,
+        quiet_hours_start=config.quiet_hours_start,
+        quiet_hours_end=config.quiet_hours_end,
+        tz_offset_minutes=config.tz_offset_minutes,
+        origin_pincode=config.origin_pincode,
+        holdout_rate_percent=config.holdout_rate_percent,
+        prepaid_enabled=config.prepaid_enabled).model_dump()
 
 
 def _key_out(record: ApiKeyRecord, plaintext: Optional[str] = None) -> Dict[str, Any]:
@@ -88,7 +105,8 @@ def _updated_config(tenant: Tenant, payload: schemas.ConfigUpdateIn) -> Merchant
         "auto_cancel_enabled", "max_hold_minutes", "reply_window_hours",
         "decision_latency_budget_ms", "quiet_hours_start", "quiet_hours_end",
         "tz_offset_minutes", "max_paid_actions_per_order",
-        "max_messages_per_buyer_24h", "origin_pincode")
+        "max_messages_per_buyer_24h", "origin_pincode",
+        "holdout_rate_percent", "prepaid_enabled")
     for name in direct:
         value = getattr(payload, name)
         if value is not None:
@@ -140,6 +158,32 @@ def _decision_out(d: states.Disposition) -> Dict[str, Any]:
         degraded=d.degraded).model_dump()
 
 
+def _verified_address(tenant: Tenant, order: Any,
+                      payload: schemas.AddressIn) -> Address:
+    """The patched address, or a 422 after recording why it was refused."""
+    patch = _address(payload)
+    merged = merge_address(order.address, patch)
+    # A patch with a new PIN must still agree with the city it ends up with.
+    verification = verify_address_patch(order.address, merged,
+                                        reference=REFERENCE)
+    if not verification.accepted:
+        tenant.audit.append(
+            tenant.merchant_id, "address.patch_rejected",
+            {"order_id": order.id, "code": verification.code,
+             "detail": verification.detail},
+            order_id=order.id, actor="verifier")
+        raise HTTPException(
+            HTTP_422, "%s: %s" % (verification.code, verification.detail))
+    return merged
+
+
+def _payment_out(link: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if link is None:
+        return None
+    return {"url": link["url"], "amount_paise": link["amount_paise"],
+            "paid_at": link["paid_at"]}
+
+
 def _resolve_order_id(tenant: Tenant, order_id: Optional[str],
                       external_id: Optional[str]) -> str:
     if order_id:
@@ -168,10 +212,9 @@ def create_order(request: Request, payload: schemas.OrderIn,
     modes the response is always `release: true` -- those modes never block
     fulfilment, by definition.
 
-    **Integration contract:** if this endpoint returns a non-2xx status, or times
-    out, print the label. Every error body carries `release: true` for exactly that
-    reason. A system that stops a merchant shipping when it is broken is worse than
-    no system.
+    **Integration contract:** if this endpoint returns a 5xx status, or times
+    out, print the label. A system that stops a merchant shipping when it is broken
+    is worse than no system. A 4xx means the request itself was rejected.
     """
     app_state = state_of(request)
     mode = _enum(Mode, payload.mode, "mode") if payload.mode else None
@@ -271,6 +314,7 @@ def get_order(request: Request, order_id: str,
                  "incentive_paise": a.incentive_paise, "at": a.created_at}
                 for a in actions],
             messages=messages,
+            payment=_payment_out(PaymentRepo(tenant).for_order(order_id)),
             outcome=None if outcome is None else {
                 "kind": outcome.kind.value, "reported_at": outcome.reported_at,
                 "carrier_reason": outcome.carrier_reason,
@@ -294,13 +338,17 @@ def resolve_order(request: Request, order_id: str,
                 return slot.response
             service = app_state.service(tenant)
             try:
+                address = None
+                if payload.address is not None:
+                    address = _verified_address(
+                        tenant, OrderRepo(tenant).get(order_id), payload.address)
                 disposition = service.resolve(
-                    order_id, resolution,
-                    address=_address(payload.address) if payload.address else None,
+                    order_id, resolution, address=address,
                     detail=payload.detail)
             except NotFound:
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "no such order")
             except ValueError as exc:
+                slot.store({"detail": str(exc)}, status_code=HTTP_422)
                 raise HTTPException(HTTP_422, str(exc))
             body = _decision_out(disposition)
             slot.store(body)
@@ -318,42 +366,69 @@ def inbound_message(request: Request, order_id: str,
     """Persist a buyer reply before applying its verified structured proposal."""
     app_state = state_of(request)
     channel = _enum(Channel, payload.channel, "channel")
+    # Extraction may call a model, so it happens before the lock is taken.
+    proposed = None
+    if payload.address is None and states.read_reply(payload.body)[1] == "unknown":
+        found = extract_address(payload.body)
+        if found:
+            proposed = schemas.AddressIn(**found)
     with app_state.lock:
         with Idempotent(tenant, "POST /v1/orders/messages/inbound", key,
                         {"order_id": order_id,
                          **payload.model_dump(mode="json")}) as slot:
             if slot.replayed:
+                if slot.status_code >= 400:
+                    raise HTTPException(slot.status_code,
+                                        str(slot.response["detail"]))
                 return slot.response
-            orders = OrderRepo(tenant)
+            service = app_state.service(tenant)
             try:
-                order = orders.get(order_id)
+                order = OrderRepo(tenant).get(order_id)
                 MessageRepo(tenant).record_inbound(
                     order.id, order.buyer_id, channel=channel,
                     body=payload.body)
-                if payload.address is not None:
-                    verification = verify_address_patch(
-                        order.address, _address(payload.address),
-                        reference=REFERENCE)
-                    if not verification.accepted:
-                        tenant.audit.append(
-                            tenant.merchant_id,
-                            "address.patch_rejected",
-                            {"order_id": order_id, "code": verification.code,
-                             "detail": verification.detail},
-                            order_id=order_id, actor="verifier")
-                        raise HTTPException(
-                            HTTP_422, "%s: %s" % (verification.code,
-                                                   verification.detail))
-                resolution = (states.Resolution.ADDRESS_CORRECTED
-                              if payload.address is not None
-                              else states.Resolution.ADDRESS_CONFIRMED)
-                disposition = app_state.service(tenant).resolve(
-                    order_id, resolution,
-                    address=_address(payload.address)
-                    if payload.address is not None else None,
-                    detail=payload.detail or payload.body)
+                opted_out, intent = states.read_reply(payload.body)
+                if opted_out:
+                    BuyerRepo(tenant).set_never_contact(order.buyer_id)
+
+                resolution = None
+                address = None
+                patch = payload.address
+                if patch is None and proposed is not None:
+                    latest = DecisionRepo(tenant).latest(order.id)
+                    if (order.state.value == "awaiting_buyer" and latest
+                            and latest.action is ActionKind.ADDRESS_REPAIR):
+                        patch = proposed
+                if intent == "cancel":
+                    resolution = states.Resolution.CANCELLED_BY_BUYER
+                elif patch is not None:
+                    address = _verified_address(tenant, order, patch)
+                    resolution = states.Resolution.ADDRESS_CORRECTED
+                elif intent == "confirm":
+                    latest = DecisionRepo(tenant).latest(order.id)
+                    resolution = (
+                        states.Resolution.CONTACT_CONFIRMED
+                        if latest is not None
+                        and latest.action is ActionKind.CONTACT_VERIFY
+                        else states.Resolution.ADDRESS_CONFIRMED)
+
+                if resolution is not None:
+                    disposition = service.resolve(
+                        order_id, resolution, address=address,
+                        detail=payload.detail)
+                elif opted_out:
+                    # Pending contact is over; the parcel carries on.
+                    disposition = service.release(
+                        order_id, reason="buyer opted out", actor="buyer")
+                else:
+                    disposition = service.current(
+                        order_id, reason="reply not understood; still waiting")
             except NotFound:
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "no such order")
+            except HTTPException as exc:
+                # Remember the refusal, so a retry does not store the reply twice.
+                slot.store({"detail": exc.detail}, status_code=exc.status_code)
+                raise
             except ValueError as exc:
                 raise HTTPException(HTTP_422, str(exc))
             body = _decision_out(disposition)
@@ -539,20 +614,43 @@ def run_backtest(request: Request, payload: Optional[schemas.HistoricalBacktestI
     return run(seed=seed, n_orders=orders, include_sensitivity=sensitivity)
 
 
+@router.get("/reports/mistakes",
+            summary="Where it was wrong: the costliest returned orders")
+def mistakes(request: Request,
+             tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        return {"orders": OrderRepo(tenant).costliest_returns()}
+
+
+@router.get("/reports/incrementality",
+            summary="Acted-on orders against the control group")
+def read_incrementality(request: Request,
+                        tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        return incrementality(tenant)
+
+
 @router.get("/reports/roi", summary="Read the merchant ROI report")
 def get_roi_report(request: Request, tenant: Tenant = Depends(get_tenant),
                    arm: str = "live", since: Optional[str] = None
                    ) -> Dict[str, Any]:
     if not arm or len(arm) > 40:
         raise HTTPException(HTTP_422, "arm must be a non-empty short name")
-    return roi_report(tenant, arm=arm, since=since)
+    if since is not None:
+        try:
+            since = format_ts(parse_ts(since))
+        except (ValueError, OverflowError):
+            raise HTTPException(HTTP_422, "since must be an ISO-8601 timestamp")
+    with state_of(request).lock:
+        return roi_report(tenant, arm=arm, since=since)
 
 
 @router.get("/audit", summary="Export the tenant audit chain")
 def export_audit(request: Request, tenant: Tenant = Depends(get_tenant)
                  ) -> Dict[str, Any]:
-    verification = tenant.audit.verify(tenant.merchant_id)
-    exported = tenant.audit.export(tenant.merchant_id)
+    with state_of(request).lock:
+        verification = tenant.audit.verify(tenant.merchant_id)
+        exported = tenant.audit.export(tenant.merchant_id)
     exported["verification"] = {
         "ok": verification.ok,
         "entries_checked": verification.entries_checked,
@@ -564,44 +662,217 @@ def export_audit(request: Request, tenant: Tenant = Depends(get_tenant)
 
 @router.get("/merchant/config", response_model=schemas.ConfigOut,
             summary="Read merchant decision and economic configuration")
-def get_config(tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    return _config_out(tenant)
+def get_config(request: Request,
+               tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        return _config_out(tenant)
 
 
 @router.patch("/merchant/config", response_model=schemas.ConfigOut,
               summary="Update merchant decision and economic configuration")
-def update_config(payload: schemas.ConfigUpdateIn,
+def update_config(request: Request, payload: schemas.ConfigUpdateIn,
                   tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    try:
-        updated = save_config(tenant, _updated_config(tenant, payload))
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(HTTP_422, str(exc))
-    return _config_out(updated)
+    with state_of(request).lock:
+        try:
+            updated = save_config(tenant, _updated_config(tenant, payload))
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(HTTP_422, str(exc))
+        return _config_out(updated)
 
 
 @router.get("/merchant/api-keys", response_model=list[schemas.ApiKeyOut],
             summary="List merchant API-key metadata")
-def get_api_keys(tenant: Tenant = Depends(get_tenant)) -> List[Dict[str, Any]]:
-    return [_key_out(record) for record in list_api_keys(tenant)]
+def get_api_keys(request: Request,
+                 tenant: Tenant = Depends(get_tenant)) -> List[Dict[str, Any]]:
+    with state_of(request).lock:
+        return [_key_out(record) for record in list_api_keys(tenant)]
 
 
 @router.post("/merchant/api-keys", response_model=schemas.ApiKeyOut,
              summary="Issue a merchant API key; plaintext is returned once")
-def create_api_key(payload: schemas.ApiKeyCreateIn,
+def create_api_key(request: Request, payload: schemas.ApiKeyCreateIn,
                    tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
     if payload.mode not in ("test", "live"):
         raise HTTPException(HTTP_422, "mode must be test or live")
-    plaintext, record = issue_api_key(tenant, mode=payload.mode,
-                                      label=payload.label)
+    if payload.mode == "live" and not tenant.is_live:
+        raise HTTPException(status.HTTP_403_FORBIDDEN,
+                            "a test key cannot issue a live key")
+    with state_of(request).lock:
+        plaintext, record = issue_api_key(tenant, mode=payload.mode,
+                                          label=payload.label)
     return _key_out(record, plaintext)
 
 
 @router.post("/merchant/api-keys/{api_key_id}/revoke",
              summary="Revoke a merchant API key")
-def delete_api_key(api_key_id: str,
+def delete_api_key(request: Request, api_key_id: str,
                    tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
-    try:
+    with state_of(request).lock:
+        active = {r.id: r for r in list_api_keys(tenant) if r.active}
+        target = active.get(api_key_id)
+        if target is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND,
+                                "no active key with that id")
+        if target.mode == "live" and not tenant.is_live:
+            raise HTTPException(status.HTTP_403_FORBIDDEN,
+                                "a test key cannot revoke a live key")
+        if len(active) == 1:
+            raise HTTPException(status.HTTP_409_CONFLICT,
+                                "cannot revoke the last active key")
         revoke_api_key(tenant, api_key_id)
-    except Exception as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc))
     return {"revoked": True, "api_key_id": api_key_id}
+
+
+@router.post("/buyers/consent",
+             summary="Record consent, withdrawal or opt-out for a buyer")
+def set_buyer_consent(request: Request, payload: schemas.ConsentIn,
+                      tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    channel = (_enum(Channel, payload.channel, "channel")
+               if payload.channel is not None else None)
+    with state_of(request).lock:
+        buyers = BuyerRepo(tenant)
+        # Upsert, so an opt-out arriving before the first order still sticks.
+        if not normalise_phone(payload.phone).digits:
+            raise HTTPException(HTTP_422, "phone has no digits")
+        buyer = buyers.upsert(phone=payload.phone)
+        if payload.never_contact:
+            buyers.set_never_contact(buyer.id, source="merchant")
+        if channel is not None and payload.granted is not None:
+            buyers.set_consent(buyer.id, channel, payload.granted,
+                               source="merchant")
+        buyer = buyers.get(buyer.id)
+    return {"buyer_id": buyer.id, "consent": buyer.consent,
+            "never_contact": buyer.never_contact}
+
+
+# ==========================================================================
+# the model
+# ==========================================================================
+
+@router.get("/models", summary="Model registry, calibration and active version")
+def list_models(request: Request,
+                tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        repo = ModelRepo(tenant)
+        return {"models": repo.all(),
+                "labels_available": len(repo.training_examples()),
+                "labels_required": tenant.config.min_labels_to_train,
+                "fallback": "rule-v1" if repo.active() is None else None}
+
+
+@router.post("/models/train",
+             summary="Train on this merchant's outcomes; promote if calibrated")
+def train_model(request: Request,
+                tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        examples = ModelRepo(tenant).training_examples()
+    if len(examples) < tenant.config.min_labels_to_train:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            "%d labelled orders, %d required"
+                            % (len(examples), tenant.config.min_labels_to_train))
+    try:
+        result = ml.train(examples,
+                          max_ece_ppm=tenant.config.max_ece_to_promote_ppm)
+    except ValueError as exc:
+        raise HTTPException(HTTP_422, str(exc))
+    promote = result["promotable"] and result["winner"] != "rule"
+    with state_of(request).lock:
+        version = ModelRepo(tenant).register(result, promote=promote)
+    return {"version": version, "winner": result["winner"],
+            "promoted": promote, "metrics": result["metrics"]}
+
+
+@router.post("/models/rollback", summary="Return to the rule score")
+def rollback_model(request: Request,
+                   tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        ModelRepo(tenant).retire()
+    return {"active": "rule-v1"}
+
+
+# ==========================================================================
+# webhooks
+# ==========================================================================
+
+@router.post("/webhooks", summary="Register an endpoint; the secret is shown once")
+def add_webhook(request: Request, payload: schemas.WebhookIn,
+                tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    try:
+        url = delivery.check_url(payload.url)
+    except ValueError as exc:
+        raise HTTPException(HTTP_422, str(exc))
+    secret = "whsec_" + secrets.token_hex(24)
+    with state_of(request).lock:
+        endpoint_id = WebhookRepo(tenant).add(url, secret)
+    return {"id": endpoint_id, "url": url, "secret": secret}
+
+
+@router.get("/webhooks", summary="Endpoints and recent deliveries")
+def list_webhooks(request: Request,
+                  tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        repo = WebhookRepo(tenant)
+        return {"endpoints": [{"id": e["id"], "url": e["url"]}
+                              for e in repo.endpoints()],
+                "deliveries": repo.log()}
+
+
+@router.delete("/webhooks/{endpoint_id}", summary="Stop delivering to an endpoint")
+def remove_webhook(request: Request, endpoint_id: str,
+                   tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        if not WebhookRepo(tenant).remove(endpoint_id):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such endpoint")
+    return {"removed": True}
+
+
+@router.post("/webhooks/deliver", summary="Deliver pending events now")
+def deliver_webhooks(request: Request,
+                     tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    return {"delivered": delivery.deliver(tenant, lock=state_of(request).lock)}
+
+
+@router.post("/webhooks/deliveries/{delivery_id}/replay",
+             summary="Queue one delivery again")
+def replay_webhook(request: Request, delivery_id: str,
+                   tenant: Tenant = Depends(get_tenant)) -> Dict[str, Any]:
+    with state_of(request).lock:
+        if not WebhookRepo(tenant).replay(delivery_id):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such delivery")
+    return {"queued": True}
+
+
+# ==========================================================================
+# payments
+# ==========================================================================
+
+@router.post("/payments/razorpay/{merchant_id}",
+             summary="Razorpay webhook, authenticated by its signature")
+async def razorpay_webhook(request: Request,
+                           merchant_id: str) -> Dict[str, str]:
+    """No API key: Razorpay signs the body. No time window: it retries for a day,
+    and applying the same payment twice does nothing."""
+    app_state = state_of(request)
+    provider = app_state.payments
+    if provider is None or merchant_id != provider.merchant_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no payment account")
+    body = await request.body()
+    signature = request.headers.get("x-razorpay-signature", "")
+    if not signature or not verify_payload(provider.webhook_secret, body,
+                                           signature):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bad signature")
+    try:
+        event = json.loads(body)
+        if event["event"] != "payment_link.paid":
+            return {"result": "ignored"}
+        link = event["payload"]["payment_link"]["entity"]
+        link_id, amount = str(link["id"]), int(link["amount_paid"])
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(HTTP_422, "not a payment link event")
+
+    def apply() -> str:
+        with app_state.lock:
+            tenant = load_tenant(app_state.db, app_state.runtime, merchant_id)
+            return app_state.service(tenant).record_payment(link_id, amount)
+
+    return {"result": await run_in_threadpool(apply)}
