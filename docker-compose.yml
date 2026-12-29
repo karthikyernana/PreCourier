@@ -4,6 +4,9 @@ services:
     build: .
     restart: unless-stopped
     env_file: .env
+    environment:
+      # Only Caddy can reach this port, so its X-Forwarded-For is the real caller.
+      FORWARDED_ALLOW_IPS: "*"
     volumes: [data:/data]
   caddy:
     image: caddy:2
