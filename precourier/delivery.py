@@ -24,7 +24,7 @@ _EVENTS = {
     "decision.made": "decision.made", "action.attempted": "action.taken",
     "address.patched": "order.repaired", "order.released": "order.released",
     "order.auto_released": "order.released",
-    "payment.received": "payment.received",
+    "payment.received": "payment.received", "order.held": "order.held",
 }
 _BY_STATE = {"cancelled": "order.cancelled", "escalated": "escalation.raised"}
 
@@ -75,12 +75,15 @@ def enqueue(tenant: Tenant) -> None:
                     if row["kind"] == "order.state_changed" else None)
                 if event is None or not row["order_id"]:
                     continue
+                if endpoint["url"].startswith("store:") and event in (
+                        "decision.made", "action.taken"):
+                    continue                 # nothing a store has to change
                 data: Dict[str, Any] = {"order_id": row["order_id"]}
                 order = orders.find(row["order_id"])
                 if order is not None:
                     data["external_id"] = order.external_id
                     data["state"] = order.state.value
-                    # The store needs the patched address to print the label.
+                    # The merchant needs the patched address to print the label.
                     if event in ("order.released", "order.repaired"):
                         data["address"] = order.address.as_text()
                 body = json.dumps({
@@ -92,7 +95,8 @@ def enqueue(tenant: Tenant) -> None:
 
 
 def deliver(tenant: Tenant, *, lock: Any = None,
-            post: Callable[[str, bytes, Dict[str, str]], int] = http_post) -> int:
+            post: Callable[[str, bytes, Dict[str, str]], int] = http_post,
+            push: Optional[Callable[[Tenant, str, str], None]] = None) -> int:
     """Queue new events and attempt everything pending. Returns successes.
 
     The lock is held for database work only, never across the network call.
@@ -102,16 +106,28 @@ def deliver(tenant: Tenant, *, lock: Any = None,
         enqueue(tenant)
         pending = WebhookRepo(tenant).pending()
     sent = 0
+    pushed = set()
     for item in pending:
         body = item["payload_json"].encode()
         status: Optional[int] = None
         error = ""
         try:
-            status = post(item["url"], body, {
-                "Content-Type": "application/json",
-                "X-PreCourier-Event": item["event"],
-                "X-PreCourier-Signature":
-                    "sha256=" + sign_payload(item["secret"], body)})
+            if item["url"].startswith("store:"):
+                if push is None:
+                    continue
+                target = (item["url"][6:],
+                          json.loads(body)["data"]["order_id"])
+                # A push writes the current state, so one covers every event.
+                if target not in pushed:
+                    push(tenant, *target)
+                    pushed.add(target)
+                status = 200
+            else:
+                status = post(item["url"], body, {
+                    "Content-Type": "application/json",
+                    "X-PreCourier-Event": item["event"],
+                    "X-PreCourier-Signature":
+                        "sha256=" + sign_payload(item["secret"], body)})
         except Exception as exc:                  # noqa: BLE001
             error = "%s: %s" % (type(exc).__name__, exc)
         with guard:

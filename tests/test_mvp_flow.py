@@ -213,6 +213,7 @@ def test_operator_console_is_a_real_read_only_api_view():
     app = create_app(db=db, runtime=runtime, sweeper=False)
     response = TestClient(app).get("/console")
     assert response.status_code == 200
-    assert "Decision queue" in response.text
-    assert "Gate arithmetic" in response.text
+    script = TestClient(app).get("/static/console.js").text
+    assert "Decision queue" in script
+    assert "Gate arithmetic" in script
     assert "marketing simulator" not in response.text

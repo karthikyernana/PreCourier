@@ -2,6 +2,12 @@
 
 This is the durable queue for the remaining product. A future AI agent should select one phase, read its PRD references, inspect current source, implement the smallest complete lifecycle, add tests, and update this file with evidence.
 
+## Where each phase stands (2026-12-29)
+
+- **Built, not yet run against real services:** 1, 2, 4, 5, 7, 8, 9, 10, 11 (no approval workflows), 13, 16.
+- **Partly built:** 3 (tracking only, no booking or serviceability), 6 (no part payment), 12 (languages on the buyer's page only), 14 (no PostgreSQL or SAML), 15 (several stores only).
+- **Not built:** 17 needs real outcomes first. 18.
+
 ## Ordered phases
 
 1. LLM address extraction and message composition behind deterministic verification.

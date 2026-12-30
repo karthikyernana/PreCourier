@@ -77,6 +77,8 @@ def test_webhooks_are_signed_retried_and_logged(monkeypatch):
 
     first = delivery.deliver(tenant, post=post)
     assert "decision.made" in seen
+    assert delivery.deliver(tenant, post=post) == 0        # backing off
+    tenant.runtime.clock.advance(minutes=2)
     assert delivery.deliver(tenant, post=post) == 1        # the one retry
     assert first == len(seen) - 2
     assert delivery.deliver(tenant, post=post) == 0

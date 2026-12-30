@@ -102,6 +102,8 @@ class MerchantConfig:
     holdout_rate_percent: int = 0
     #: Offer prepaid conversion. Also needs payment keys on the server.
     prepaid_enabled: bool = False
+    #: Erase a buyer's personal data this long after their last order. 0 keeps it.
+    retention_days: int = 730
 
     # ---- guardrails (PRD section 5) --------------------------------------
     quiet_hours_start: int = 21                # local hour, inclusive
@@ -178,6 +180,8 @@ class MerchantConfig:
         if self.max_hold_minutes <= 0:
             raise ConfigError("max_hold_minutes must be positive; fulfilment must "
                               "always be released eventually")
+        if self.retention_days < 0 or 0 < self.retention_days < 30:
+            raise ConfigError("retention_days must be 0, or at least 30")
         if not 0 <= self.holdout_rate_percent <= 50:
             raise ConfigError("holdout_rate_percent must be within 0..50")
         if not 0 <= self.quiet_hours_start <= 23 or not 0 <= self.quiet_hours_end <= 23:

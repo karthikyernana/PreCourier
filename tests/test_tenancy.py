@@ -39,7 +39,7 @@ PACKAGE = pathlib.Path(tenancy.__file__).parent
 #: `store/db.py` is excluded deliberately: its statements are table-agnostic
 #: templates (`INSERT INTO %s ...`), so there is no table name to check and no
 #: merchant to scope to -- that is the layer being wrapped, not a query.
-SQL_MODULES = ("store/repo.py", "tenancy.py", "audit.py")
+SQL_MODULES = ("store/repo.py", "store/accounts.py", "tenancy.py", "audit.py")
 
 
 # ==========================================================================

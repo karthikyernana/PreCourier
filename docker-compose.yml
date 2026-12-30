@@ -1,0 +1,21 @@
+# One app instance only: the database is SQLite. Caddy provides HTTPS.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Only Caddy can reach this port, so its X-Forwarded-For is the real caller.
+      FORWARDED_ALLOW_IPS: "*"
+      PRECOURIER_PUBLIC_URL: https://${DOMAIN:?set DOMAIN in .env}
+      PRECOURIER_BACKUP_DIR: /data/backups
+    volumes: [data:/data]
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${DOMAIN:?set DOMAIN in .env} --to app:8000
+    ports: ["80:80", "443:443"]
+    volumes: [caddy:/data]
+volumes:
+  data:
+  caddy:

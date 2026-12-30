@@ -1,7 +1,7 @@
 # Current Handoff
 
-**Date:** 2026-09-02
-**Status:** MVP implementation in progress; deterministic rule, explicit simulated verification adapter, durable outbox, operator console, local provisioning, synthetic backtest, historical CSV projection, ROI, audit, and health slices implemented
+**Date:** 2026-12-29
+**Status:** product built end to end; no provider has been run against its real service
 
 ## Read first
 
@@ -9,11 +9,11 @@
 
 ## Evidence
 
-The original backend suite passed 168 tests at inspection. The current suite passes 263 tests (see CURRENT-STATE) and covers foundation invariants plus deterministic intelligence, the default simulated address-repair flow, verification rejection, backtest reproducibility, ROI reporting, and audit/health surfaces. The landing-page source referenced by old `.agents` handoffs is absent. The PRD appendix preserves its product requirements and marks the frontend claims as historical, not runtime evidence.
+301 tests pass; see `docs/CURRENT-STATE.md` for what they cover and what is not proven.
 
 ## Safe next task
 
-Implement the next complete boundary without exposing unsupported capabilities: add an operator-controlled outbox worker, then add one real store/carrier integration. Keep live messaging, carrier, payments, and Shopify work in `docs/POST-MVP.md` until provider contracts are verified. Provider contracts and HMAC signing primitives now exist in `precourier/adapters.py` and `precourier/webhooks.py`, but no vendor is enabled.
+Connect one real store in shadow mode, one provider at a time, and fix what the real services do differently from the stand-ins in `tests/test_platform.py`.
 
 ## Never assume
 

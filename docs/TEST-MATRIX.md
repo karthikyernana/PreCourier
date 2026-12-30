@@ -2,7 +2,7 @@
 
 ## Existing evidence
 
-The original baseline suite contained 168 passing tests (263 now) across API, audit, guards, ledger, orders, and tenancy. It proves the current foundation but not the missing product layers.
+The original baseline suite contained 168 passing tests (301 now) across API, audit, guards, ledger, orders, and tenancy. It proves the current foundation but not the missing product layers.
 
 ## MVP additions
 
@@ -21,9 +21,11 @@ The original baseline suite contained 168 passing tests (263 now) across API, au
 | Tenant security | no cross-tenant feature, message, outcome, or report access | Partial, existing tenancy tests plus scoped reasoning/report queries |
 | Decision latency | deterministic rule path stays below configured budget in local check | Implemented, `tests/test_performance.py`; production p95 monitoring planned |
 
-## Post-MVP additions
+## Platform
 
-Provider contract tests, HMAC signing/replay, payment callback verification, bandit posterior movement, calibration promotion gate, model drift, Shopify privacy webhooks, WooCommerce fallback, carrier corrections, retention/deletion, regional-language extraction, SSO/RBAC, backup restore, and chaos-mode tests.
+`tests/test_platform.py` covers accounts, two-step login, teams, tenant switching, encrypted connections, Shopify hold-fix-release, courier outcomes, refunds, erasure (by searching every table for the buyer's data), billing, daily jobs, alerts, drift, slow-provider isolation and opening a first-release database.
+
+Still needed: contract tests against each provider's real sandbox.
 
 ## Required command evidence
 

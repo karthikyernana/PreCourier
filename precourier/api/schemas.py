@@ -164,6 +164,10 @@ class ResolutionIn(_Strict):
     detail: str = ""
 
 
+class ReplyIn(_Strict):
+    body: str = Field(min_length=1, max_length=2000)
+
+
 class InboundMessageIn(_Strict):
     """A buyer reply on the simulated channel.
 
@@ -226,6 +230,7 @@ class ConfigUpdateIn(_Strict):
     default_channel: Optional[str] = None
     origin_pincode: Optional[str] = None
     holdout_rate_percent: Optional[int] = Field(default=None, ge=0, le=50)
+    retention_days: Optional[int] = Field(default=None, ge=0, le=36_500)
     prepaid_enabled: Optional[bool] = None
 
 
@@ -251,6 +256,7 @@ class WebhookIn(_Strict):
 
 
 class ApiKeyCreateIn(_Strict):
+    role: str = "owner"
     mode: str = "test"
     label: str = ""
 
@@ -281,12 +287,14 @@ class ConfigOut(BaseModel):
     tz_offset_minutes: int
     origin_pincode: str
     holdout_rate_percent: int
+    retention_days: int
     prepaid_enabled: bool
 
 
 class ApiKeyOut(BaseModel):
     id: str
     key_prefix: str
+    role: str = "owner"
     mode: str
     label: str
     created_at: str

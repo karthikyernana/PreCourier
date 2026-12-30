@@ -2,17 +2,15 @@
 
 PreCourier is India-first, pre-dispatch COD decision infrastructure. It evaluates an order before label creation, explains the likely delivery constraint, and applies merchant-specific rupee economics before choosing whether to intervene.
 
-## Current MVP
+## What it does
 
-The current repository contains a tested vertical slice:
+- **Takes in orders** from Shopify, WooCommerce or the API, and puts risky ones on hold in the store.
+- **Decides** with each merchant's own costs, using fixed rules or a model trained on that merchant's results.
+- **Asks the buyer** by WhatsApp, SMS or email, with consent, to fix the address, confirm, pay online or cancel. The buyer's page speaks seven languages.
+- **Learns** from courier tracking, and measures itself against a control group.
+- **For the business:** a website, sign-up, teams and roles, two-step login, encrypted connections, buyer-data export and erasure, optional subscription billing, daily encrypted backups, alerts and metrics.
 
-```text
-order intake -> observable rule risk -> cause evidence -> ledger gate
-  -> simulated address-repair message -> buyer reply -> PIN verification
-  -> append-only address revision -> release -> delivered/RTO outcome -> report
-```
-
-The default application uses a deterministic rule model and no message channel. Signed webhooks go to endpoints a merchant registers, an LLM is called only when `LLM_BASE_URL` is set, and Telegram only by the demo when configured. Razorpay is called only when its keys are set. There is no WhatsApp, SMS, store or live carrier integration. Synthetic backtest results are labelled synthetic and are not customer evidence. The simulated channel exists only in automated verification tests and is not selected by a normal application launch.
+No provider has been run against its real service yet: they are tested against stand-ins. Synthetic backtest results are labelled synthetic and are not customer evidence.
 
 ## Try it
 
@@ -24,11 +22,13 @@ python3 -m venv .venv
 
 It prints a test key. Paste it into `http://127.0.0.1:8000/shop` to place an order and reply to it, then into `/console` to see the decision. For messages on a real phone: create a bot with @BotFather, send it a message, set `TELEGRAM_BOT_TOKEN`, run `python -m precourier.telegram` to get your chat ID, set `TELEGRAM_CHAT_ID`, then start the demo.
 
-**Prepaid links (Razorpay, test mode first).** Set `RAZORPAY_MERCHANT_ID`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and `RAZORPAY_WEBHOOK_SECRET`, turn on `prepaid_enabled` in the merchant policy, and point a Razorpay webhook for `payment_link.paid` at `https://<your-server>/v1/payments/razorpay/<merchant_id>`. Razorpay must be able to reach that address, so it will not work against `127.0.0.1`. The buyer's phone number is sent to Razorpay.
-
-**Control group.** Set `holdout_rate_percent` to leave that share of actionable orders untouched, then read `/v1/reports/incrementality` or the console's Money page.
+**Control group.** Set `holdout_rate_percent` to leave that share of actionable orders untouched, then read `/v1/reports/incrementality` or the console's Results page.
 
 `python -m precourier.train` trains and calibrates the risk model on the synthetic world. A merchant's own model is trained with `POST /v1/models/train` once they have enough outcomes; it is promoted only if calibrated, and the rule score is the fallback.
+
+## Deploy
+
+See `docs/DEPLOY.md`.
 
 ## Run
 
@@ -55,9 +55,8 @@ export PRECOURIER_PEPPER="local-development-secret"
 ```
 
 Open `http://127.0.0.1:8000/docs` to inspect the production API contract, or
-`http://127.0.0.1:8000/console` for the read-only operator view. The console asks
-for a merchant API key in the browser and then loads only that merchant's queue,
-reasoning, gate arithmetic, messages, outcomes, and audit status. A merchant must
+`http://127.0.0.1:8000/` for the website. Create an account there, or open
+`/console` and use an API key. A merchant must
 be provisioned and issued a key by the local setup command above before making
 authenticated requests. The default app has no message provider, so an
 address-repair decision will release rather than pretend a buyer was contacted.

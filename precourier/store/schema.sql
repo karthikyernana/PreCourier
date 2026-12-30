@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
     label        TEXT NOT NULL DEFAULT '',
     created_at   TEXT NOT NULL,
     last_used_at TEXT,
-    revoked_at   TEXT
+    revoked_at   TEXT,
+    role         TEXT NOT NULL DEFAULT 'owner'
 );
 CREATE INDEX IF NOT EXISTS api_keys_merchant ON api_keys(merchant_id);
 
@@ -105,7 +106,8 @@ CREATE TABLE IF NOT EXISTS merchant_config (
                                      CHECK (max_messages_per_buyer_24h >= 0),
     default_channel                  TEXT NOT NULL DEFAULT 'simulated'
                                      CHECK (default_channel IN ('simulated',
-                                            'telegram', 'whatsapp', 'sms')),
+                                            'telegram', 'whatsapp', 'sms',
+                                            'email')),
 
     min_labels_to_train              INTEGER NOT NULL CHECK (min_labels_to_train > 0),
     max_ece_to_promote_ppm           INTEGER NOT NULL CHECK (max_ece_to_promote_ppm > 0),
@@ -113,6 +115,7 @@ CREATE TABLE IF NOT EXISTS merchant_config (
     origin_pincode                   TEXT NOT NULL DEFAULT '',
     holdout_rate_percent             INTEGER NOT NULL DEFAULT 0,
     prepaid_enabled                  INTEGER NOT NULL DEFAULT 0,
+    retention_days                   INTEGER NOT NULL DEFAULT 730,
     updated_at                       TEXT NOT NULL
 );
 
@@ -435,6 +438,8 @@ CREATE TABLE IF NOT EXISTS payment_links (
     amount_paise  INTEGER NOT NULL CHECK (amount_paise > 0),
     url           TEXT NOT NULL,
     paid_at       TEXT,
+    payment_id    TEXT NOT NULL DEFAULT '',
+    refunded_at   TEXT,
     created_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS payment_links_order
@@ -495,10 +500,91 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
     status_code   INTEGER,
     error         TEXT NOT NULL DEFAULT '',
     created_at    TEXT NOT NULL,
-    delivered_at  TEXT
+    delivered_at  TEXT,
+    available_at  TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS webhook_deliveries_merchant
     ON webhook_deliveries(merchant_id, created_at);
+
+-- ==========================================================================
+-- people, connections and operations
+-- ==========================================================================
+
+-- A person. What they may do in which store is a row in `users`.
+CREATE TABLE IF NOT EXISTS accounts (
+    id              TEXT NOT NULL PRIMARY KEY,
+    email           TEXT NOT NULL UNIQUE,
+    password_hash   TEXT NOT NULL DEFAULT '',
+    totp_secret     TEXT NOT NULL DEFAULT '',
+    totp_enabled    INTEGER NOT NULL DEFAULT 0 CHECK (totp_enabled IN (0, 1)),
+    totp_last_step  INTEGER NOT NULL DEFAULT 0,
+    recovery_json   TEXT NOT NULL DEFAULT '[]',
+    verified_at     TEXT,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_sessions (
+    token_hash   TEXT NOT NULL PRIMARY KEY,
+    account_id   TEXT NOT NULL REFERENCES accounts(id),
+    merchant_id  TEXT REFERENCES merchants(id),
+    created_at   TEXT NOT NULL,
+    expires_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS account_sessions_account ON account_sessions(account_id);
+
+-- Single-use links: email verification, password reset, team invitation.
+CREATE TABLE IF NOT EXISTS account_tokens (
+    token_hash   TEXT NOT NULL PRIMARY KEY,
+    kind         TEXT NOT NULL CHECK (kind IN ('verify', 'reset', 'invite')),
+    email        TEXT NOT NULL,
+    merchant_id  TEXT REFERENCES merchants(id),
+    role         TEXT NOT NULL DEFAULT '',
+    expires_at   TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+
+-- A merchant's own provider accounts. `sealed` is encrypted.
+CREATE TABLE IF NOT EXISTS connections (
+    merchant_id   TEXT NOT NULL REFERENCES merchants(id),
+    kind          TEXT NOT NULL,
+    external_key  TEXT NOT NULL DEFAULT '',
+    sealed        TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (merchant_id, kind)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS connections_external
+    ON connections(kind, external_key) WHERE external_key <> '';
+
+-- Other names an order goes by: a store's order number, a courier's waybill.
+CREATE TABLE IF NOT EXISTS order_refs (
+    merchant_id  TEXT NOT NULL REFERENCES merchants(id),
+    ref          TEXT NOT NULL,
+    order_id     TEXT NOT NULL REFERENCES orders(id),
+    PRIMARY KEY (merchant_id, ref)
+);
+
+CREATE TABLE IF NOT EXISTS buyer_links (
+    token_hash   TEXT NOT NULL PRIMARY KEY,
+    merchant_id  TEXT NOT NULL REFERENCES merchants(id),
+    order_id     TEXT NOT NULL REFERENCES orders(id),
+    expires_at   TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS billing (
+    merchant_id      TEXT NOT NULL PRIMARY KEY REFERENCES merchants(id),
+    trial_ends_at    TEXT NOT NULL,
+    subscription_id  TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'trial',
+    paid_until       TEXT NOT NULL DEFAULT '',
+    updated_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS job_runs (
+    name    TEXT NOT NULL PRIMARY KEY,
+    ran_at  TEXT NOT NULL,
+    detail  TEXT NOT NULL DEFAULT ''
+);
 
 -- Replaying a mutating request returns the stored response rather than acting
 -- twice. `request_hash` catches a key reused with a different body.
@@ -626,8 +712,17 @@ CREATE TRIGGER IF NOT EXISTS decisions_no_delete
 BEFORE DELETE ON decisions
 BEGIN SELECT RAISE(ABORT, 'decisions is immutable'); END;
 
+-- One exception to immutability: a person's right to erasure. The text may be
+-- replaced by a marker; everything that says what happened, and when, may not.
 CREATE TRIGGER IF NOT EXISTS messages_no_update
 BEFORE UPDATE ON messages
+WHEN NOT (NEW.body = '[erased]' AND NEW.id = OLD.id
+          AND NEW.merchant_id = OLD.merchant_id AND NEW.order_id = OLD.order_id
+          AND NEW.buyer_id = OLD.buyer_id AND NEW.action_id IS OLD.action_id
+          AND NEW.channel = OLD.channel AND NEW.direction = OLD.direction
+          AND NEW.template_id = OLD.template_id
+          AND NEW.provider_ref = OLD.provider_ref AND NEW.status = OLD.status
+          AND NEW.created_at = OLD.created_at)
 BEGIN SELECT RAISE(ABORT, 'messages is immutable'); END;
 
 CREATE TRIGGER IF NOT EXISTS messages_no_delete
@@ -636,6 +731,12 @@ BEGIN SELECT RAISE(ABORT, 'messages is immutable'); END;
 
 CREATE TRIGGER IF NOT EXISTS order_addresses_no_update
 BEFORE UPDATE ON order_addresses
+WHEN NOT (NEW.raw = '[erased]' AND NEW.line1 = '' AND NEW.line2 = ''
+          AND NEW.landmark = '' AND NEW.locality = '' AND NEW.id = OLD.id
+          AND NEW.merchant_id = OLD.merchant_id AND NEW.order_id = OLD.order_id
+          AND NEW.revision = OLD.revision AND NEW.source = OLD.source
+          AND NEW.city = OLD.city AND NEW.state = OLD.state
+          AND NEW.pincode = OLD.pincode AND NEW.created_at = OLD.created_at)
 BEGIN
     SELECT RAISE(ABORT, 'order_addresses is append-only: a patch is a new revision');
 END;

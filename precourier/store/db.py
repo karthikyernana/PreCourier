@@ -132,16 +132,11 @@ class Database:
         """Run `schema.sql`. Idempotent: every statement is `IF NOT EXISTS`."""
         with open(SCHEMA_PATH, encoding="utf-8") as handle:
             ddl = handle.read()
-        # executescript() commits any open transaction, so it runs outside `tx`.
-        self._conn.executescript(ddl)
-        # `IF NOT EXISTS` does not add columns to a database made earlier.
-        have = {r["name"] for r in self._conn.execute(
-            "PRAGMA table_info(merchant_config)").fetchall()}
-        for column in ("holdout_rate_percent", "prepaid_enabled"):
-            if column not in have:
-                self._conn.execute(
-                    "ALTER TABLE merchant_config ADD COLUMN %s "
-                    "INTEGER NOT NULL DEFAULT 0" % column)
+        with self._lock:
+            self._before_schema()
+            # executescript() commits any open transaction, so it runs outside `tx`.
+            self._conn.executescript(ddl)
+            self._after_schema()
         row = self._conn.execute(
             "SELECT MAX(version) AS v FROM schema_version").fetchone()
         if row is None or row["v"] is None:
@@ -153,6 +148,49 @@ class Database:
                 "database at %s was written by schema version %d; this build "
                 "understands %d. Refusing to run against a newer schema."
                 % (self.path, int(row["v"]), SCHEMA_VERSION))
+
+    def _before_schema(self) -> None:
+        """Drop what `IF NOT EXISTS` would otherwise leave in its old form."""
+        old = {r["name"]: str(r["sql"]) for r in self._conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL")}
+        for trigger in ("messages_no_update", "order_addresses_no_update"):
+            if trigger in old and "[erased]" not in old[trigger]:
+                self._conn.execute("DROP TRIGGER " + trigger)
+        # SQLite cannot widen a CHECK in place, so the table is rebuilt.
+        config = old.get("merchant_config", "")
+        if config and "'email'" not in config:
+            self._conn.execute(
+                "ALTER TABLE merchant_config RENAME TO merchant_config_old")
+
+    def _after_schema(self) -> None:
+        def columns(table: str) -> List[str]:
+            return [str(r["name"]) for r in self._conn.execute(
+                "PRAGMA table_info(%s)" % table).fetchall()]
+
+        if "merchant_config_old" in self.table_names():
+            names = ", ".join(columns("merchant_config_old"))
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO merchant_config (%s) "
+                "SELECT %s FROM merchant_config_old" % (names, names))
+            self._conn.execute("DROP TABLE merchant_config_old")
+            self._conn.execute("COMMIT")
+        # `IF NOT EXISTS` does not add columns to a database made earlier.
+        for table, column, kind in (
+                ("merchant_config", "holdout_rate_percent",
+                 "INTEGER NOT NULL DEFAULT 0"),
+                ("merchant_config", "prepaid_enabled",
+                 "INTEGER NOT NULL DEFAULT 0"),
+                ("merchant_config", "retention_days",
+                 "INTEGER NOT NULL DEFAULT 730"),
+                ("api_keys", "role", "TEXT NOT NULL DEFAULT 'owner'"),
+                ("payment_links", "payment_id", "TEXT NOT NULL DEFAULT ''"),
+                ("payment_links", "refunded_at", "TEXT"),
+                ("webhook_deliveries", "available_at",
+                 "TEXT NOT NULL DEFAULT ''")):
+            if column not in columns(table):
+                self._conn.execute("ALTER TABLE %s ADD COLUMN %s %s"
+                                   % (table, column, kind))
 
     def close(self) -> None:
         self._conn.close()
@@ -248,9 +286,11 @@ class Database:
         Surfaced on the console's health page: a merchant deciding whether to
         trust this thing with their dispatch queue is entitled to see it.
         """
-        problems = [row[0] for row in self._conn.execute("PRAGMA integrity_check")
-                    if row[0] != "ok"]
-        for row in self._conn.execute("PRAGMA foreign_key_check"):
+        with self._lock:
+            checked = self._conn.execute("PRAGMA integrity_check").fetchall()
+            orphans = self._conn.execute("PRAGMA foreign_key_check").fetchall()
+        problems = [row[0] for row in checked if row[0] != "ok"]
+        for row in orphans:
             problems.append("foreign key violation: %s" % (tuple(row),))
         return problems
 
